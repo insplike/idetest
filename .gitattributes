@@ -1,0 +1,16 @@
+* text=auto eol=lf
+
+# Windows 专属脚本/工程文件保持 CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.pro text eol=crlf
+*.sln text eol=crlf
+*.vcxproj* text eol=crlf
+
+# 二进制，禁止换行转换
+*.png binary
+*.jpg binary
+*.ico binary
+*.ttf binary
+*.woff binary
+*.woff2 binary

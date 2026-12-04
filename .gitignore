@@ -1,0 +1,44 @@
+# ---- Qt 构建目录（Qt Creator 生成的影子构建） ----
+/build-*/
+/Makefile
+/Makefile.*
+.qmake.stash
+
+# ---- 编译产物（兜底，源码目录里也不应该出现） ----
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.res
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+*.vcxproj*
+*.sln
+.vs/
+
+# ---- 部署输出 ----
+/monacoedit/install/
+/monacoedit/dist/
+
+# ---- CEF SDK（extract_xhcefmanagerlib.cmd 解压得到，含 libcef.dll） ----
+/monacoedit/XHCefManagerlib/
+
+# ---- 前端 ----
+/monacoedit/front/node_modules/
+/monacoedit/front/dist/
+/monacoedit/front/.vite/
+npm-debug.log*
+yarn-error.log*
+
+# ---- IDE / 系统 ----
+.idea/
+.vscode/
+*.pro.user
+Thumbs.db
+Desktop.ini
