@@ -42,3 +42,6 @@ yarn-error.log*
 *.pro.user
 Thumbs.db
 Desktop.ini
+
+# ---- 本地工作区状态 ----
+/monacoedit/.monacoedit.json
