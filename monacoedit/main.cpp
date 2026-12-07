@@ -5,6 +5,7 @@
 #include <xhcefmanager.h>
 
 #include <QApplication>
+#include <QDebug>
 #include <QDir>
 #include <QMessageBox>
 
@@ -60,5 +61,7 @@ int main(int argc, char* argv[])
     ///CEF 的退出在 MainWindow::closeEvent 中完成（同 xhcefexample）
     MainWindow window;
     window.show();
+
+    qInfo() << "Monaco Lua Editor 启动完成";
     return app.exec();
 }

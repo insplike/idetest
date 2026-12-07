@@ -1,15 +1,56 @@
-///入口：创建 Monaco 实例、注册 Lua 能力、对接宿主 cefQuery
+///入口：创建 Monaco 实例、按语言注册能力、对接宿主 cefQuery
 import * as monaco from 'monaco-editor';
 import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
+import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
+import CssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
+import HtmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
+import TsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 
 import './styles.css';
 import { createEditorSession } from './editor.js';
-import { attachLuaLint, registerLuaCompletion } from './lua.js';
+import { createLspClient } from './lsp/client.js';
+import { createCompletionApi } from './lsp/completion-api.js';
+import { registerLuaProviders } from './lsp/monaco-providers.js';
+import { createFileTree } from './tree.js';
+import { createSearchPanel } from './search.js';
+import { createTabBar } from './tabs.js';
+import { createBreadcrumb } from './breadcrumb.js';
+import { createEditorsPicker } from './editors-picker.js';
+import { createMenuBar } from './menubar.js';
+import { createMarkdownPreview } from './markdown-preview.js';
+import { createOutputPanel } from './outputpanel.js';
+import { createSymbolPanel } from './symbols.js';
+import { createRunView, LAUNCH_TEMPLATE } from './runview.js';
 import { isHostAvailable, listenEvents, request } from './host.js';
 
-///Monaco 只使用基础编辑 worker（Lua 高亮/补全在本地完成）
+///按语言分发 worker：Monaco 内置的 json/css/html/ts 语言服务需要各自的 worker，
+///统一返回编辑 worker 时，语言服务会因 loadForeignModule 失败报「Unexpected usage」
 self.MonacoEnvironment = {
-    getWorker: () => new EditorWorker(),
+    getWorker: (moduleId, label) =>
+    {
+        if(label === 'json')
+        {
+            return new JsonWorker();
+        }
+
+        if(label === 'css' || label === 'scss' || label === 'less')
+        {
+            return new CssWorker();
+        }
+
+        if(label === 'html' || label === 'handlebars' || label === 'razor')
+        {
+            return new HtmlWorker();
+        }
+
+        if(label === 'typescript' || label === 'javascript')
+        {
+            return new TsWorker();
+        }
+
+        ///其余语言（含 Lua）只用基础编辑 worker，高亮由 basic-languages 提供
+        return new EditorWorker();
+    },
 };
 
 function reportError(error)
@@ -17,13 +58,655 @@ function reportError(error)
     console.error(error && error.message ? error.message : error);
 }
 
-const container = document.getElementById('app');
-container.className = 'editor-container';
-container.innerHTML = '';
+///顶部前端菜单栏 + 其下的工作区（左侧侧栏/中间编辑区）
+const root = document.getElementById('app');
+root.className = 'app-shell';
+root.innerHTML = '<div class="menu-bar" id="menu-bar"></div>'
+    + '<div class="workspace" id="workspace">'
+    + '<aside class="sidebar" id="sidebar">'
+    + '<div class="activity-bar" id="activity-bar">'
+    + '<button class="activity-btn active" type="button" data-panel="tree" aria-label="工程 (Ctrl+Shift+E)" data-tip="工程 (Ctrl+Shift+E)">'
+    + '<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor">'
+    + '<path d="M1.5 3.5h4.2l1.3 1.5h7.5v7.5h-13z"/>'
+    + '</svg></button>'
+    + '<button class="activity-btn" type="button" data-panel="search" aria-label="搜索 (Ctrl+Shift+F/H)" data-tip="搜索 (Ctrl+Shift+F/H)">'
+    + '<svg viewBox="0 0 16 16" width="20" height="20">'
+    + '<circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.4"/>'
+    + '<line x1="10.2" y1="10.2" x2="14" y2="14" stroke="currentColor" stroke-width="1.4"/>'
+    + '</svg></button>'
+    + '<button class="activity-btn" type="button" data-panel="run" aria-label="运行和调试 (Ctrl+Shift+D)" data-tip="运行和调试 (Ctrl+Shift+D)">'
+    + '<svg viewBox="0 0 16 16" width="20" height="20">'
+    + '<circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.3"/>'
+    + '<path d="M6.6 5.6 10.4 8l-3.8 2.4z" fill="currentColor"/>'
+    + '</svg></button>'
+    + '<div class="activity-spacer"></div>'
+    + '<button class="activity-btn activity-collapse" id="sidebar-collapse" type="button" aria-label="隐藏侧栏" data-tip="隐藏侧栏">«</button>'
+    + '</div>'
+    + '<div class="sidebar-main">'
+    + '<div class="sidebar-panel" id="sidebar-tree"></div>'
+    + '<div class="sidebar-panel hidden" id="sidebar-search"></div>'
+    + '<div class="sidebar-panel hidden" id="sidebar-run"></div>'
+    + '</div>'
+    + '</aside>'
+    + '<div class="splitter" id="splitter" title="拖拽调整宽度"></div>'
+    + '<section class="editor-pane" id="editor-pane">'
+    + '<button class="sidebar-reveal" id="sidebar-reveal" type="button" aria-label="显示工程" data-tip="显示工程">»</button>'
+    + '<div class="tab-bar-row">'
+    + '<button class="tab-list-btn" id="prev-editor-btn" type="button" aria-label="后退" data-tip="后退 (Alt+←)">'
+    + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
+    + '<path d="M10.5 3.5 5 8l5.5 4.5V3.5z"/>'
+    + '</svg></button>'
+    + '<button class="tab-list-btn" id="next-editor-btn" type="button" aria-label="前进" data-tip="前进 (Alt+→)">'
+    + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
+    + '<path d="M5.5 3.5 11 8l-5.5 4.5V3.5z"/>'
+    + '</svg></button>'
+    + '<button class="tab-list-btn" id="tab-list-btn" type="button" aria-label="显示所有编辑器" data-tip="显示所有编辑器">'
+    + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
+    + '<path d="M3 3.5h10V5H3zM3 7h10v1.5H3zM3 10.5h10V12H3z"/>'
+    + '</svg></button>'
+    + '<div class="tab-bar" id="tab-bar"></div>'
+    + '<button class="tab-list-btn run-btn" id="run-btn" type="button" aria-label="运行当前文件 (F5)" data-tip="运行当前文件 (F5)">▶</button>'
+    + '</div>'
+    + '<div class="breadcrumb" id="breadcrumb"></div>'
+    + '<div class="editor-body">'
+    + '<div class="editor-host" id="editor-host"></div>'
+    + '<div class="markdown-preview" id="markdown-preview" hidden></div>'
+    + '<aside class="symbol-panel" id="symbol-panel" hidden></aside>'
+    + '</div>'
+    + '<section class="output-panel" id="output-panel" hidden></section>'
+    + '</section>'
+    + '</div>';
 
-const session = createEditorSession(monaco, container);
-registerLuaCompletion(monaco);
-attachLuaLint(monaco, session.editor);
+let session = null;
+
+///当前工程（project.opened 推送的 {root, name, workspace}）
+let currentProject = null;
+
+///运行状态：标签栏按钮与「运行」菜单共用
+const runState = { running: false };
+
+///侧栏宽度/隐藏状态挂在 workspace 上，root 现在是外层壳
+const workspaceEl = document.getElementById('workspace');
+
+const tabBar = createTabBar(document.getElementById('tab-bar'), {
+    onActivate: (id) => session.activate(id),
+    onClose: (id) => session.close(id).catch(reportError),
+    onCloseOthers: (id) => session.closeOthers(id).catch(reportError),
+    onCloseAll: () => session.closeAll().catch(reportError),
+});
+
+const editorsPicker = createEditorsPicker(document.getElementById('tab-list-btn'), {
+    getState: () => session.listTabs(),
+    onSelect: (id) => session.activate(id),
+});
+
+document.getElementById('prev-editor-btn').addEventListener('click', () =>
+{
+    session.goBack();
+});
+
+document.getElementById('next-editor-btn').addEventListener('click', () =>
+{
+    session.goForward();
+});
+
+const breadcrumb = createBreadcrumb(document.getElementById('breadcrumb'), {
+    ///面包屑里选中文件后按工程相对路径打开
+    onOpenFile: (relPath) => session.openByRelPath(relPath).catch(reportError),
+});
+
+///顶部菜单：文件（含最近工程）/ 视图；原生菜单栏已在宿主侧隐藏
+createMenuBar(document.getElementById('menu-bar'), {
+    onOpenFile: () => session.open().catch(reportError),
+    onOpenFolder: () => request('project.openDialog').catch(reportError),
+    onCloseProject: () => request('project.close').catch(reportError),
+    isProjectOpen: () => !! currentProject,
+    onSave: () => session.save().catch(reportError),
+    onSaveAs: () => session.saveAs().catch(reportError),
+    onToggleConsole: () => toggleOutputPanel(),
+    onToggleMarkdown: () => toggleMarkdownPreview(),
+    onToggleSymbols: () => toggleSymbolPanel(),
+    isSymbolsVisible: () => symbolPanel.isVisible(),
+    onRun: () => runCurrentFile(),
+    onStop: () => stopRun(),
+    onOpenLaunchConfig: () => openLaunchConfig().catch(reportError),
+    isRunning: () => runState.running,
+});
+
+session = createEditorSession(monaco, document.getElementById('editor-host'), tabBar);
+
+///进程内 Lua LSP：补全/悬停/签名/诊断 + 前端动态补全注册
+const lspClient = createLspClient(monaco);
+const completionApi = createCompletionApi(monaco);
+registerLuaProviders(monaco, lspClient, completionApi);
+session.setLsp(lspClient);
+window.registerCompletionApi = (owner, items) => completionApi.register(owner, items);
+window.removeCompletionApi = (owner) => completionApi.remove(owner);
+
+///Markdown 预览：预览标签激活时把渲染结果覆盖到编辑区
+createMarkdownPreview(document.getElementById('markdown-preview'), session);
+
+///输出面板：宿主日志通过 log.append 事件进入，视图菜单负责显隐
+const outputPanel = createOutputPanel(document.getElementById('output-panel'));
+
+function toggleOutputPanel()
+{
+    outputPanel.toggle();
+}
+
+///------------- 运行和调试视图 -------------
+
+const runView = createRunView(document.getElementById('sidebar-run'), {
+    onRun: () => runCurrentFile(),
+    onStop: () => stopRun(),
+    onCreateLaunchFile: () => openLaunchConfig().catch(reportError),
+    onOpenLaunchFile: () => openLaunchConfig().catch(reportError),
+});
+
+///打开工程根 launch.json（不存在则创建）；新建的空文件写入模板
+async function openLaunchConfig()
+{
+    if(! currentProject || ! currentProject.root)
+    {
+        outputPanel.show('run');
+        outputPanel.clear('run');
+        appendRunNotice('请先打开工程文件夹', 'warn');
+        return;
+    }
+
+    if(! runView.launchExists())
+    {
+        await request('file.create', { relDir: '', name: 'launch.json', isDir: false });
+        tree.refresh('');
+    }
+
+    const doc = await session.openByRelPath('launch.json');
+
+    if(doc && doc.kind === 'text' && doc.model && doc.model.getValue().trim() === '')
+    {
+        doc.model.setValue(LAUNCH_TEMPLATE);
+        await session.save();
+    }
+
+    await runView.refresh();
+}
+
+///------------- 运行当前 Lua 文件 -------------
+
+const runButton = document.getElementById('run-btn');
+
+function setRunning(running)
+{
+    runState.running = running;
+    runButton.classList.toggle('running', running);
+    runButton.textContent = running ? '■' : '▶';
+
+    const tip = running ? '停止运行 (Shift+F5)' : '运行当前文件 (F5)';
+    runButton.dataset.tip = tip;
+    runButton.setAttribute('aria-label', tip);
+}
+
+function appendRunNotice(text, level = 'info')
+{
+    outputPanel.appendRun({ level, text });
+}
+
+async function runCurrentFile()
+{
+    const doc = session.getActiveDocument();
+
+    if(! doc || doc.kind !== 'text')
+    {
+        outputPanel.show('run');
+        outputPanel.clear('run');
+        appendRunNotice('当前没有可运行的文件', 'warn');
+        return;
+    }
+
+    if(! doc.path)
+    {
+        outputPanel.show('run');
+        outputPanel.clear('run');
+        appendRunNotice('请先保存文件再运行', 'warn');
+        return;
+    }
+
+    ///每次运行前清空运行通道，再展开面板
+    outputPanel.show('run');
+    outputPanel.clear('run');
+
+    try
+    {
+        ///脏文件先落盘，保证运行的是最新内容
+        const saved = await session.save();
+        const path = (saved && saved.path) || doc.path;
+        await request('run.start', { path, name: runView.getSelectedName() });
+    }
+    catch(error)
+    {
+        setRunning(false);
+        appendRunNotice(error && error.message ? error.message : String(error), 'error');
+    }
+}
+
+async function stopRun()
+{
+    try
+    {
+        await request('run.stop');
+    }
+    catch(error)
+    {
+        appendRunNotice(error && error.message ? error.message : String(error), 'error');
+    }
+
+    setRunning(false);
+    runView.setRunning(false);
+}
+
+runButton.addEventListener('click', () =>
+{
+    if(runState.running)
+    {
+        stopRun();
+    }
+    else
+    {
+        runCurrentFile();
+    }
+});
+
+///右侧符号面板：常驻展示当前文档符号，视图菜单负责显隐
+const symbolPanel = createSymbolPanel(document.getElementById('symbol-panel'), {
+    editor: session.editor,
+    fetchSymbols: (model) => lspClient.documentSymbol(model),
+    onLayout: () => session.editor.layout(),
+    onClose: () => symbolPanel.setVisible(false),
+});
+
+function toggleSymbolPanel(visible)
+{
+    const next = typeof visible === 'boolean' ? visible : ! symbolPanel.isVisible();
+    symbolPanel.setVisible(next);
+}
+
+function toggleMarkdownPreview()
+{
+    ///在源文件与预览标签之间切换；非 Markdown 文件不响应
+    session.openPreview();
+}
+
+const sidebar = document.getElementById('sidebar');
+const splitter = document.getElementById('splitter');
+const revealButton = document.getElementById('sidebar-reveal');
+const collapseButton = document.getElementById('sidebar-collapse');
+const activityBar = document.getElementById('activity-bar');
+const treePanel = document.getElementById('sidebar-tree');
+const searchPanel = document.getElementById('sidebar-search');
+const runPanel = document.getElementById('sidebar-run');
+
+///------------- 侧栏显隐与宽度 -------------
+
+const MIN_SIDEBAR_WIDTH = 160;
+const MAX_SIDEBAR_WIDTH = 600;
+
+let sidebarWidth = Number(localStorage.getItem('monacoedit.sidebarWidth'));
+if(! (sidebarWidth >= MIN_SIDEBAR_WIDTH && sidebarWidth <= MAX_SIDEBAR_WIDTH))
+{
+    sidebarWidth = 260;
+}
+
+workspaceEl.style.setProperty('--sidebar-width', `${sidebarWidth}px`);
+
+///侧边栏显示/隐藏；隐藏后编辑器占满，需重新布局 Monaco
+function toggleSidebar(visible)
+{
+    workspaceEl.classList.toggle('sidebar-hidden', ! visible);
+    session.editor.layout();
+    scheduleWorkspaceSave();
+}
+
+function applySidebarWidth(width)
+{
+    const clamped = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, width));
+    sidebarWidth = clamped;
+    workspaceEl.style.setProperty('--sidebar-width', `${clamped}px`);
+    localStorage.setItem('monacoedit.sidebarWidth', String(Math.round(clamped)));
+    scheduleWorkspaceSave();
+}
+
+function getSidebarState()
+{
+    return {
+        visible: ! workspaceEl.classList.contains('sidebar-hidden'),
+        width: Math.round(sidebarWidth),
+    };
+}
+
+function applySidebarState(state)
+{
+    if(! state)
+    {
+        return;
+    }
+
+    if(Number(state.width) > 0)
+    {
+        applySidebarWidth(Number(state.width));
+    }
+
+    toggleSidebar(state.visible !== false);
+}
+
+revealButton.addEventListener('click', () => toggleSidebar(true));
+collapseButton.addEventListener('click', () => toggleSidebar(false));
+
+let dragging = false;
+let layoutFrame = 0;
+
+splitter.addEventListener('mousedown', (event) =>
+{
+    if(workspaceEl.classList.contains('sidebar-hidden'))
+    {
+        return;
+    }
+
+    dragging = true;
+    document.body.classList.add('resizing');
+    event.preventDefault();
+});
+
+document.addEventListener('mousemove', (event) =>
+{
+    if(! dragging)
+    {
+        return;
+    }
+
+    applySidebarWidth(event.clientX);
+
+    ///拖拽中的布局合并到下一帧，避免频繁重建 Monaco 布局
+    if(layoutFrame === 0)
+    {
+        layoutFrame = requestAnimationFrame(() =>
+        {
+            layoutFrame = 0;
+            session.editor.layout();
+        });
+    }
+});
+
+document.addEventListener('mouseup', () =>
+{
+    if(! dragging)
+    {
+        return;
+    }
+
+    dragging = false;
+    document.body.classList.remove('resizing');
+    session.editor.layout();
+});
+
+///------------- 工程面板 / 搜索面板 -------------
+
+const tree = createFileTree(treePanel, {
+    onOpenFile: (relPath) => session.openByRelPath(relPath),
+    onRenamed: (oldPath, newPath) => session.renamePath(oldPath, newPath),
+    onDeleted: (path) => session.closeByPath(path).catch(reportError),
+});
+
+const search = createSearchPanel(searchPanel, {
+    onOpenResult: async (relPath, line, column, keyword) =>
+    {
+        const doc = await session.openByRelPath(relPath);
+        session.reveal(doc, line, column, keyword);
+    },
+});
+
+function switchSidebarPanel(panel)
+{
+    activityBar.querySelectorAll('.activity-btn').forEach((button) =>
+    {
+        button.classList.toggle('active', button.dataset.panel === panel);
+    });
+
+    treePanel.classList.toggle('hidden', panel !== 'tree');
+    searchPanel.classList.toggle('hidden', panel !== 'search');
+    runPanel.classList.toggle('hidden', panel !== 'run');
+
+    ///侧栏被隐藏时点击图标，顺便把侧栏显示出来
+    if(workspaceEl.classList.contains('sidebar-hidden'))
+    {
+        toggleSidebar(true);
+    }
+
+    if(panel === 'search')
+    {
+        search.focus();
+    }
+    else if(panel === 'run')
+    {
+        ///每次切到运行视图都重新读一次 launch.json
+        runView.refresh();
+    }
+}
+
+///宿主（Qt）通过 executeJavaScript 调用，作为快捷键兜底入口
+window.monacoeditSwitchPanel = switchSidebarPanel;
+
+activityBar.addEventListener('click', (event) =>
+{
+    const button = event.target.closest('.activity-btn');
+    if(button && button.dataset.panel)
+    {
+        switchSidebarPanel(button.dataset.panel);
+    }
+});
+
+///快捷键：Ctrl+PageUp / Ctrl+PageDown 切换上一个/下一个编辑器
+document.addEventListener('keydown', (event) =>
+{
+    if(! (event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey)
+    {
+        return;
+    }
+
+    if(event.key === 'PageUp' || event.key === 'PageDown')
+    {
+        event.preventDefault();
+
+        if(event.key === 'PageUp')
+        {
+            session.prevTab();
+        }
+        else
+        {
+            session.nextTab();
+        }
+    }
+}, true);
+
+///快捷键：Ctrl+Shift+E 工程、Ctrl+Shift+F 搜索
+///捕获阶段处理，避免 Monaco 抢走按键
+document.addEventListener('keydown', (event) =>
+{
+    if(! (event.ctrlKey || event.metaKey) || event.altKey || ! event.shiftKey)
+    {
+        return;
+    }
+
+    const key = event.key.toLowerCase();
+    if(key === 'e')
+    {
+        event.preventDefault();
+        switchSidebarPanel('tree');
+    }
+    ///Ctrl+Shift+F 常被输入法（微软拼音简繁切换）占用，额外支持 Ctrl+Shift+H
+    else if(key === 'f' || key === 'h')
+    {
+        event.preventDefault();
+        switchSidebarPanel('search');
+    }
+    ///Ctrl+Shift+D 运行和调试
+    else if(key === 'd')
+    {
+        event.preventDefault();
+        switchSidebarPanel('run');
+    }
+    ///Markdown 文件：Ctrl+Shift+V 直接开关预览，非 Markdown 不拦截（保留原生粘贴行为）
+    else if(key === 'v')
+    {
+        const doc = session.getActiveDocument();
+        if(doc && /\.(md|markdown)$/i.test(doc.path || doc.name || ''))
+        {
+            event.preventDefault();
+            toggleMarkdownPreview();
+        }
+    }
+}, true);
+
+///快捷键：F5 运行当前文件，Shift+F5 停止；捕获阶段处理，避免 Monaco 抢走按键
+document.addEventListener('keydown', (event) =>
+{
+    if(event.key !== 'F5' || event.ctrlKey || event.altKey || event.metaKey)
+    {
+        return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    if(event.shiftKey)
+    {
+        stopRun();
+    }
+    else
+    {
+        runCurrentFile();
+    }
+}, true);
+
+///------------- 工作区记忆 -------------
+
+let workspaceSaveTimer = null;
+
+///防抖保存：标签切换、光标移动、保存、侧栏调整都会触发
+function scheduleWorkspaceSave()
+{
+    if(workspaceSaveTimer !== null)
+    {
+        clearTimeout(workspaceSaveTimer);
+    }
+
+    workspaceSaveTimer = setTimeout(() =>
+    {
+        workspaceSaveTimer = null;
+
+        if(! isHostAvailable())
+        {
+            return;
+        }
+
+        const state = session.getState();
+
+        ///工作区配置文件本身在编辑器中打开时先不回写，避免宿主改写正在编辑的内容
+        if(state.tabs.some((tab) => tab.path.toLowerCase().endsWith('.monacoedit.json')))
+        {
+            return;
+        }
+
+        request('workspace.save', {
+            version: 1,
+            tabs: state.tabs,
+            active: state.active,
+            sidebar: getSidebarState(),
+        }).catch(() =>
+        {
+            ///未打开工程时宿主会拒绝，忽略即可
+        });
+    }, 1200);
+}
+
+session.onStateChanged(() =>
+{
+    scheduleWorkspaceSave();
+
+    ///切换标签/文件后同步面包屑路径
+    const state = session.getState();
+    breadcrumb.setPath(state.active || '');
+});
+
+///同一工程只恢复一次，避免 project.opened 与 project.info 重复触发
+let appliedRoot = '';
+
+///工程内绝对路径转成树中的相对路径；不在工程内返回空串
+function projectRelPath(absPath, root)
+{
+    if(! absPath || ! root)
+    {
+        return '';
+    }
+
+    const normalizedRoot = String(root).replace(/[\\/]+$/, '').replace(/\\/g, '/');
+    const normalizedPath = String(absPath).replace(/\\/g, '/');
+
+    if(! normalizedPath.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`))
+    {
+        return '';
+    }
+
+    return normalizedPath.slice(normalizedRoot.length + 1);
+}
+
+function applyProject(project)
+{
+    currentProject = project;
+
+    ///工程切换时重建 Lua 语言服务索引；空根目录表示关闭工程
+    lspClient.restart(project && project.root ? project.root : '')
+        .then(() => symbolPanel.refresh())
+        .catch(reportError);
+
+    ///运行视图跟随工程刷新 launch.json 配置
+    runView.setProject(project);
+
+    if(! project || ! project.root)
+    {
+        appliedRoot = '';
+        breadcrumb.setProject('');
+        tree.setProject(null);
+        search.clear();
+        return;
+    }
+
+    tree.setProject(project);
+    search.clear();
+
+    const workspace = project.workspace || {};
+    applySidebarState(workspace.sidebar);
+
+    if(workspace.tabs && workspace.tabs.length > 0 && project.root !== appliedRoot)
+    {
+        session.restoreState(workspace)
+            .then(() =>
+            {
+                ///恢复完成后在工程树中展开并定位上次激活的标签
+                const active = session.getState().active;
+                tree.reveal(projectRelPath(active, project.root)).catch(reportError);
+            })
+            .catch(reportError);
+    }
+
+    appliedRoot = project.root;
+    breadcrumb.setProject(appliedRoot);
+
+    ///工程刚打开时标签可能还没恢复完，用当前状态补一次路径
+    const state = session.getState();
+    breadcrumb.setPath(state.active || '');
+}
+
+///------------- 宿主通信 -------------
 
 ///宿主菜单命令入口（EditorView::requestSave / requestSaveAs 调用）
 window.editorHost = {
@@ -45,6 +728,41 @@ window.editorHost = {
     },
 };
 
+///页面内链接交给系统默认浏览器：阻止 CEF 在应用内跳转/弹窗
+///Ctrl+左键、普通左键、target=_blank 都走同一入口
+document.addEventListener('click', (event) =>
+{
+    const anchor = event.target && event.target.closest ? event.target.closest('a[href]') : null;
+    if(! anchor)
+    {
+        return;
+    }
+
+    const href = anchor.getAttribute('href') || '';
+
+    ///锚点、脚本链接、站内相对链接保持原行为
+    if(! /^(https?:|mailto:)/i.test(href))
+    {
+        return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    request('shell.openUrl', { url: href }).catch(reportError);
+}, true);
+
+///window.open 同样转交系统浏览器（OSR 下没有弹出窗口）
+window.open = (url) =>
+{
+    if(url)
+    {
+        request('shell.openUrl', { url: String(url) }).catch(reportError);
+    }
+
+    return null;
+};
+
 ///宿主主动推送的文档事件
 listenEvents((event) =>
 {
@@ -53,9 +771,103 @@ listenEvents((event) =>
         return;
     }
 
+    if(event.type === 'project.opened')
+    {
+        applyProject(event.data || {});
+    }
+
+    if(event.type === 'project.closed')
+    {
+        applyProject(null);
+
+        ///关闭目录同时关闭所有标签（脏文档会先弹出确认）
+        session.closeAll().catch(reportError);
+    }
+
     if(event.type === 'file.opened')
     {
         session.applyFile(event.data || {});
+    }
+
+    ///目录内容被外部修改：刷新对应层级
+    if(event.type === 'dir.changed')
+    {
+        const relPath = (event.data && event.data.relPath) || '';
+        tree.refresh(relPath);
+
+        ///工程根变化意味着 launch.json 可能被新增/删除/修改
+        if(relPath === '')
+        {
+            runView.refresh();
+        }
+    }
+
+    ///已打开的文件被外部修改：提示重载或直接同步
+    if(event.type === 'file.externalChanged')
+    {
+        session.handleExternalChange(event.data || {}).catch(reportError);
+
+        const path = String((event.data && event.data.path) || '');
+        if(path.toLowerCase().endsWith('launch.json'))
+        {
+            runView.refresh();
+        }
+    }
+
+    ///宿主日志（Qt 日志 / 页面 console）
+    if(event.type === 'log.append')
+    {
+        outputPanel.append(event.data || {});
+    }
+
+    ///运行：开始 / 输出 / 结束
+    if(event.type === 'run.started')
+    {
+        const data = event.data || {};
+        setRunning(true);
+        outputPanel.show('run');
+
+        const entryPath = String(data.path || '');
+        const name = entryPath.split(/[\\/]/).pop();
+
+        ///入口文件在工程内时显示相对路径，否则显示完整路径
+        const root = (currentProject && currentProject.root ? String(currentProject.root) : '')
+            .replace(/[\\/]+$/, '')
+            .replace(/\\/g, '/');
+        const normalized = entryPath.replace(/\\/g, '/');
+        const entry = root && normalized.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+            ? normalized.slice(root.length + 1)
+            : entryPath;
+
+        runView.setRunning(true, {
+            name: runView.getSelectedName() || name,
+            interpreter: data.interpreter,
+            entry,
+            entryPath,
+        });
+        appendRunNotice(`> 运行 ${name}（${data.interpreter || 'lua'}）`);
+    }
+
+    if(event.type === 'run.output')
+    {
+        const data = event.data || {};
+        outputPanel.appendRunLines(data.stream, data.text);
+    }
+
+    if(event.type === 'run.finished')
+    {
+        const data = event.data || {};
+        const code = Number(data.code) || 0;
+        setRunning(false);
+        runView.setRunning(false);
+        appendRunNotice(data.crashed ? `进程异常退出，代码 ${code}` : `进程退出，代码 ${code}`,
+            data.crashed || code !== 0 ? 'error' : 'info');
+    }
+
+    ///LSP 服务器主动通知：诊断等
+    if(event.type === 'lsp.notification')
+    {
+        lspClient.handleNotification(event.data && event.data.json);
     }
 });
 
@@ -65,6 +877,12 @@ if(isHostAvailable())
         .then((result) =>
         {
             console.info(`编辑器已就绪，宿主版本 ${result.managerVersion || 'unknown'}`);
+        })
+        ///页面刷新时恢复已打开的工程与工作区
+        .then(() => request('project.info'))
+        .then((project) =>
+        {
+            applyProject(project);
         })
         .catch(reportError);
 }

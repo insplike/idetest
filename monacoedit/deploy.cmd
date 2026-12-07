@@ -44,6 +44,18 @@ if exist "%WEB%\index.html" (
     echo [WARN] %WEB%\index.html not found, skip web assets ^(run npm run build in front first^)
 )
 
+rem 4.5) ripgrep: optional search backend, placed next to the exe
+if exist "%SRC%\rg.exe" (
+    xcopy /Y "%SRC%\rg.exe" "%OUT%\" >nul || goto :fail
+) else (
+    echo [WARN] %SRC%\rg.exe not found, global search falls back to built-in scanner
+)
+
+rem 4.6) Lua API stubs scanned by the built-in language service
+if exist "%ROOT%lua-api" (
+    xcopy /E /I /Y /D "%ROOT%lua-api" "%OUT%\lua-api" >nul || goto :fail
+)
+
 rem 5) Qt runtime
 set "WDQ="
 if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" set "WDQ=%QTDIR%\bin\windeployqt.exe"

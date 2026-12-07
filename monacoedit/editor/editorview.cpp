@@ -5,12 +5,94 @@
 #include "fileservice.h"
 #include "filedata.h"
 
+#include <QFileDialog>
+#include <QMessageBox>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QProcess>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QSettings>
+
 
 namespace
 {
     QString toCompactJson(const QJsonObject& obj)
     {
         return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    }
+
+    ///最近工程记录存放在 %APPDATA%/monacoedit/monacoedit.ini
+    const int kMaxRecentProjects = 8;
+
+    ///图片预览上限：超过后不加载，避免 base64 撑爆前端内存
+    const qint64 kMaxImageSize = 32LL * 1024 * 1024;
+
+    ///图片扩展名 → MIME；不支持的格式返回空
+    QString imageMimeForPath(const QString& path)
+    {
+        static const QHash<QString, QString> kMimes = {
+            {QStringLiteral("png"),  QStringLiteral("image/png")},
+            {QStringLiteral("jpg"),  QStringLiteral("image/jpeg")},
+            {QStringLiteral("jpeg"), QStringLiteral("image/jpeg")},
+            {QStringLiteral("gif"),  QStringLiteral("image/gif")},
+            {QStringLiteral("webp"), QStringLiteral("image/webp")},
+            {QStringLiteral("bmp"),  QStringLiteral("image/bmp")},
+            {QStringLiteral("svg"),  QStringLiteral("image/svg+xml")},
+            {QStringLiteral("ico"),  QStringLiteral("image/x-icon")},
+        };
+
+        return kMimes.value(QFileInfo(path).suffix().toLower());
+    }
+
+    ///读取图片并构造前端预览数据（base64 data 部分）
+    bool readImagePayload(const QString& path, QJsonObject* payload, QString& error)
+    {
+        const QString mime = imageMimeForPath(path);
+        if(mime.isEmpty())
+        {
+            error = QStringLiteral("不支持的图片格式");
+            return false;
+        }
+
+        const QFileInfo info(path);
+        if(info.size() > kMaxImageSize)
+        {
+            error = QStringLiteral("图片过大（超过 32MB）");
+            return false;
+        }
+
+        QFile file(path);
+        if(! file.open(QIODevice::ReadOnly))
+        {
+            error = QStringLiteral("无法读取图片：%1").arg(file.errorString());
+            return false;
+        }
+
+        const QByteArray raw = file.readAll();
+
+        payload->insert(QStringLiteral("path"), info.absoluteFilePath());
+        payload->insert(QStringLiteral("image"), true);
+        payload->insert(QStringLiteral("mime"), mime);
+        payload->insert(QStringLiteral("data"), QString::fromLatin1(raw.toBase64()));
+        payload->insert(QStringLiteral("size"), QJsonValue(info.size()));
+        payload->insert(QStringLiteral("mtime"), QJsonValue(info.lastModified().toMSecsSinceEpoch()));
+        return true;
+    }
+
+    ///二进制等不可编辑文件的返回数据：前端只建标签并显示提示
+    QJsonObject makeBinaryPayload(const QString& path)
+    {
+        const QFileInfo info(path);
+        QJsonObject payload;
+        payload.insert(QStringLiteral("path"), info.absoluteFilePath());
+        payload.insert(QStringLiteral("binary"), true);
+        payload.insert(QStringLiteral("size"), QJsonValue(info.size()));
+        payload.insert(QStringLiteral("mtime"), QJsonValue(info.lastModified().toMSecsSinceEpoch()));
+        payload.insert(QStringLiteral("message"), QStringLiteral("不支持编辑二进制文件"));
+        return payload;
     }
 }
 
@@ -21,11 +103,97 @@ EditorView::EditorView(QWidget* parent, const QString& initUrl, bool urlToFolder
     ///未注册的方法会在消息路由层被直接丢弃，前后端都收不到回调
     registerOnqueryMethod(Proto::Method::AppReady);
     registerOnqueryMethod(Proto::Method::FileOpenDialog);
+    registerOnqueryMethod(Proto::Method::FileRead);
+    registerOnqueryMethod(Proto::Method::FileReadImage);
+    registerOnqueryMethod(Proto::Method::ProjectOpenDialog);
+    registerOnqueryMethod(Proto::Method::ProjectInfo);
+    registerOnqueryMethod(Proto::Method::ProjectClose);
+    registerOnqueryMethod(Proto::Method::ProjectRecentList);
+    registerOnqueryMethod(Proto::Method::ProjectRecentOpen);
+    registerOnqueryMethod(Proto::Method::ProjectRecentClear);
+    registerOnqueryMethod(Proto::Method::DirList);
     registerOnqueryMethod(Proto::Method::FileSave);
     registerOnqueryMethod(Proto::Method::FileSaveAs);
+    registerOnqueryMethod(Proto::Method::FileCreate);
+    registerOnqueryMethod(Proto::Method::FileRename);
+    registerOnqueryMethod(Proto::Method::FileTrash);
+    registerOnqueryMethod(Proto::Method::FileReveal);
+    registerOnqueryMethod(Proto::Method::ShellOpenUrl);
+    registerOnqueryMethod(Proto::Method::ProjectSearch);
+    registerOnqueryMethod(Proto::Method::WorkspaceSave);
     registerOnqueryMethod(Proto::Method::EditorDirty);
+    registerOnqueryMethod(Proto::Method::EditorActivate);
     registerOnqueryMethod(Proto::Method::EditorCursor);
     registerOnqueryMethod(Proto::Method::EventListen);
+    registerOnqueryMethod(Proto::Method::LspMessage);
+    registerOnqueryMethod(Proto::Method::LspReloadApi);
+    registerOnqueryMethod(Proto::Method::RunStart);
+    registerOnqueryMethod(Proto::Method::RunStop);
+    registerOnqueryMethod(Proto::Method::RunConfigs);
+
+    ///LSP 主动通知（诊断等）：切回 GUI 线程走统一事件通道，避免与事件缓存竞争
+    m_lua.setNotifier([this](const QJsonObject& message)
+    {
+        const QString json = toCompactJson(message);
+        QMetaObject::invokeMethod(this, [this, json]()
+        {
+            QJsonObject data;
+            data.insert(QStringLiteral("json"), json);
+            pushEvent(Proto::Event::LspNotification, data);
+        }, Qt::QueuedConnection);
+    });
+
+    ///工程目录变化 -> 通知前端刷新对应节点
+    connect(&m_project, &ProjectService::dirChanged, this, [this](const QString& relPath)
+    {
+        QJsonObject payload;
+        payload.insert(QStringLiteral("relPath"), relPath);
+        pushEvent(Proto::Event::DirChanged, payload);
+    });
+
+    ///已打开文件被外部修改（或被删除）-> 通知前端决定是否重载
+    connect(&m_project, &ProjectService::fileChanged, this, [this](const QString& absPath)
+    {
+        const QFileInfo info(absPath);
+        QJsonObject payload;
+        payload.insert(QStringLiteral("path"), QDir::fromNativeSeparators(absPath));
+        payload.insert(QStringLiteral("mtime"),
+                       info.exists()
+                           ? QJsonValue(static_cast<double>(
+                                 info.lastModified().toMSecsSinceEpoch()))
+                           : QJsonValue(0));
+        pushEvent(Proto::Event::FileExternalChanged, payload);
+    });
+
+    ///运行事件：开始 / 输出 / 结束都走统一事件通道
+    connect(&m_run, &RunService::started, this,
+            [this](const QString& path, const QString& interpreter, const QString& cwd)
+    {
+        QJsonObject payload;
+        payload.insert(QStringLiteral("path"), QDir::fromNativeSeparators(path));
+        payload.insert(QStringLiteral("interpreter"), interpreter);
+        payload.insert(QStringLiteral("cwd"), QDir::fromNativeSeparators(cwd));
+        pushEvent(Proto::Event::RunStarted, payload);
+    });
+
+    connect(&m_run, &RunService::output, this,
+            [this](const QString& stream, const QString& text)
+    {
+        QJsonObject payload;
+        payload.insert(QStringLiteral("stream"), stream);
+        payload.insert(QStringLiteral("text"), text);
+        pushEvent(Proto::Event::RunOutput, payload);
+    });
+
+    connect(&m_run, &RunService::finished, this,
+            [this](int code, bool crashed, qint64 durationMs)
+    {
+        QJsonObject payload;
+        payload.insert(QStringLiteral("code"), code);
+        payload.insert(QStringLiteral("crashed"), crashed);
+        payload.insert(QStringLiteral("durationMs"), QJsonValue(static_cast<double>(durationMs)));
+        pushEvent(Proto::Event::RunFinished, payload);
+    });
 }
 
 EditorView* EditorView::create(QWidget* parent, const QString& initUrl, bool urlToFolder)
@@ -47,9 +215,10 @@ EditorView* EditorView::create(QWidget* parent, const QString& initUrl, bool url
         xhCefManager->createView(parent, initUrl, urlToFolder));
 }
 
-bool EditorView::readIntoState(const QString& path, FileData* out, QString& error)
+bool EditorView::readIntoState(const QString& path, FileData* out, QString& error,
+                               bool force)
 {
-    if(! FileService::read(path, out, error))
+    if(! FileService::read(path, out, error, force))
     {
         return false;
     }
@@ -64,6 +233,37 @@ bool EditorView::readIntoState(const QString& path, FileData* out, QString& erro
 
 bool EditorView::loadFile(const QString& path, QString* error)
 {
+    ///图片走只读预览事件，不进入文本编辑流程
+    if(! imageMimeForPath(path).isEmpty())
+    {
+        QJsonObject payload;
+        QString imageError;
+        if(! readImagePayload(path, &payload, imageError))
+        {
+            if(error)
+            {
+                *error = imageError;
+            }
+            return false;
+        }
+
+        m_path = QFileInfo(path).absoluteFilePath();
+        m_dirty = false;
+        emit documentStateChanged(m_path, false);
+        pushEvent(Proto::Event::FileOpened, payload);
+        return true;
+    }
+
+    ///二进制文件同样开标签，只回传提示数据，不进入文本编辑流程
+    if(FileService::isBinaryFile(path))
+    {
+        m_path = QFileInfo(path).absoluteFilePath();
+        m_dirty = false;
+        emit documentStateChanged(m_path, false);
+        pushEvent(Proto::Event::FileOpened, makeBinaryPayload(path));
+        return true;
+    }
+
     FileData data;
     QString err;
     if(! readIntoState(path, &data, err))
@@ -103,6 +303,140 @@ void EditorView::requestSaveAs()
                           .arg(toCompactJson(command)));
 }
 
+void EditorView::appendLogLine(const QString& level, const QString& time, const QString& text)
+{
+    QJsonObject payload;
+    payload.insert(QStringLiteral("level"), level);
+    payload.insert(QStringLiteral("time"), time);
+    payload.insert(QStringLiteral("text"), text);
+    pushEvent(Proto::Event::LogAppend, payload);
+}
+
+bool EditorView::openProjectPath(const QString& root, QString& error)
+{
+    ///切换工程前先结束正在运行的脚本，避免工作目录悬空
+    m_run.stop();
+
+    if(! m_project.open(root, error))
+    {
+        return false;
+    }
+
+    emit projectOpened(m_project.root());
+    pushEvent(Proto::Event::ProjectOpened, m_project.describe());
+    rememberProject(m_project.root());
+    m_lua.openProject(m_project.root());
+    return true;
+}
+
+void EditorView::closeProject()
+{
+    m_run.stop();
+
+    if(! m_project.isOpen())
+    {
+        return;
+    }
+
+    m_project.close();
+    m_lua.closeProject();
+
+    ///主动关闭后，下次启动不再自动恢复该工程
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+    settings.remove(QStringLiteral("lastProject"));
+
+    emit projectClosed();
+    pushEvent(Proto::Event::ProjectClosed, QJsonObject());
+}
+
+void EditorView::restoreLastProject()
+{
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+    const QString last = settings.value(QStringLiteral("lastProject")).toString();
+
+    ///目录被删或移动时不打扰用户，保持空白状态
+    if(last.isEmpty() || ! QFileInfo(last).isDir())
+    {
+        return;
+    }
+
+    QString error;
+    if(! openProjectPath(last, error))
+    {
+        qWarning() << "恢复上次工程失败:" << last << error;
+    }
+}
+
+QStringList EditorView::recentProjects() const
+{
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+    return settings.value(QStringLiteral("recentProjects")).toStringList();
+}
+
+void EditorView::forgetProject(const QString& root)
+{
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+    QStringList recent = settings.value(QStringLiteral("recentProjects")).toStringList();
+    recent.removeAll(root);
+    settings.setValue(QStringLiteral("recentProjects"), recent);
+
+    if(settings.value(QStringLiteral("lastProject")).toString() == root)
+    {
+        settings.remove(QStringLiteral("lastProject"));
+    }
+}
+
+void EditorView::clearRecentProjects()
+{
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+    settings.remove(QStringLiteral("recentProjects"));
+    settings.remove(QStringLiteral("lastProject"));
+}
+
+void EditorView::rememberProject(const QString& root)
+{
+    const QString canonical = QDir(root).canonicalPath();
+    if(canonical.isEmpty())
+    {
+        return;
+    }
+
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+    QStringList recent = settings.value(QStringLiteral("recentProjects")).toStringList();
+    recent.removeAll(canonical);
+    recent.prepend(canonical);
+    while(recent.size() > kMaxRecentProjects)
+    {
+        recent.removeLast();
+    }
+
+    settings.setValue(QStringLiteral("recentProjects"), recent);
+    settings.setValue(QStringLiteral("lastProject"), canonical);
+}
+
+void EditorView::openProjectDialog()
+{
+    const QString root = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("打开工程目录"));
+
+    if(root.isEmpty())
+    {
+        return;
+    }
+
+    QString error;
+    if(! openProjectPath(root, error))
+    {
+        QMessageBox::warning(this, QStringLiteral("打开工程失败"), error);
+    }
+}
+
 void EditorView::queryExec(const QString& queryName,
                            qint64 queryId,
                            bool persistent,
@@ -119,6 +453,42 @@ void EditorView::queryExec(const QString& queryName,
     {
         handleOpenDialog(queryId, persistent);
     }
+    else if(queryName == Proto::Method::FileRead)
+    {
+        handleFileRead(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::FileReadImage)
+    {
+        handleReadImage(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::ProjectOpenDialog)
+    {
+        handleProjectOpenDialog(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::ProjectInfo)
+    {
+        handleProjectInfo(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::ProjectClose)
+    {
+        handleProjectClose(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::ProjectRecentList)
+    {
+        handleRecentList(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::ProjectRecentOpen)
+    {
+        handleRecentOpen(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::ProjectRecentClear)
+    {
+        handleRecentClear(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::DirList)
+    {
+        handleDirList(queryId, persistent, param);
+    }
     else if(queryName == Proto::Method::FileSave)
     {
         handleSave(queryId, persistent, param);
@@ -127,9 +497,41 @@ void EditorView::queryExec(const QString& queryName,
     {
         handleSaveAs(queryId, persistent, param);
     }
+    else if(queryName == Proto::Method::FileCreate)
+    {
+        handleFileCreate(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::FileRename)
+    {
+        handleFileRename(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::FileTrash)
+    {
+        handleFileTrash(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::FileReveal)
+    {
+        handleFileReveal(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::ShellOpenUrl)
+    {
+        handleOpenUrl(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::ProjectSearch)
+    {
+        handleProjectSearch(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::WorkspaceSave)
+    {
+        handleWorkspaceSave(queryId, persistent, param);
+    }
     else if(queryName == Proto::Method::EditorDirty)
     {
         handleDirty(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::EditorActivate)
+    {
+        handleActivate(queryId, persistent, param);
     }
     else if(queryName == Proto::Method::EditorCursor)
     {
@@ -138,6 +540,26 @@ void EditorView::queryExec(const QString& queryName,
     else if(queryName == Proto::Method::EventListen)
     {
         handleEventListen(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::LspMessage)
+    {
+        handleLspMessage(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::LspReloadApi)
+    {
+        handleLspReloadApi(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::RunStart)
+    {
+        handleRunStart(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::RunStop)
+    {
+        handleRunStop(queryId, persistent);
+    }
+    else if(queryName == Proto::Method::RunConfigs)
+    {
+        handleRunConfigs(queryId, persistent);
     }
     else
     {
@@ -169,15 +591,44 @@ void EditorView::handleReady(qint64 queryId, bool persistent)
 void EditorView::handleOpenDialog(qint64 queryId, bool persistent)
 {
     const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开 Lua 文件"),
+        this, QStringLiteral("打开文件"),
         m_path.isEmpty() ? QString() : QFileInfo(m_path).absolutePath(),
-        QStringLiteral("Lua 文件 (*.lua);;所有文件 (*.*)"));
+        QStringLiteral("所有文件 (*.*);;Lua 文件 (*.lua);;文本文件 (*.txt *.md *.json *.js *.ts *.py *.c *.h *.cpp *.hpp)"));
 
     if(path.isEmpty())
     {
         QJsonObject result;
         result.insert(QStringLiteral("cancel"), true);
         replyOk(queryId, persistent, result);
+        return;
+    }
+
+    ///图片不按文本读取，直接返回预览数据
+    if(! imageMimeForPath(path).isEmpty())
+    {
+        QJsonObject payload;
+        QString error;
+        if(! readImagePayload(path, &payload, error))
+        {
+            replyFail(queryId, persistent, QStringLiteral("E_IMAGE"), error);
+            return;
+        }
+
+        m_path = QFileInfo(path).absoluteFilePath();
+        m_dirty = false;
+        emit documentStateChanged(m_path, false);
+
+        replyOk(queryId, persistent, payload);
+        return;
+    }
+
+    ///二进制文件同样开标签，只回传提示数据
+    if(FileService::isBinaryFile(path))
+    {
+        m_path = QFileInfo(path).absoluteFilePath();
+        m_dirty = false;
+        emit documentStateChanged(m_path, false);
+        replyOk(queryId, persistent, makeBinaryPayload(path));
         return;
     }
 
@@ -198,6 +649,223 @@ void EditorView::handleOpenDialog(qint64 queryId, bool persistent)
     result.insert(QStringLiteral("eol"), data.eol);
     result.insert(QStringLiteral("mtime"), QJsonValue(data.mtime));
     replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleProjectOpenDialog(qint64 queryId, bool persistent)
+{
+    const QString root = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("打开工程目录"));
+
+    if(root.isEmpty())
+    {
+        QJsonObject result;
+        result.insert(QStringLiteral("cancel"), true);
+        replyOk(queryId, persistent, result);
+        return;
+    }
+
+    QString error;
+    if(! openProjectPath(root, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OPEN_PROJECT"), error);
+        return;
+    }
+
+    replyOk(queryId, persistent, m_project.describe());
+}
+
+void EditorView::handleProjectInfo(qint64 queryId, bool persistent)
+{
+    replyOk(queryId, persistent, m_project.describe());
+}
+
+void EditorView::handleProjectClose(qint64 queryId, bool persistent)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("当前没有打开的工程"));
+        return;
+    }
+
+    ///closeProject 内部会推 project.closed 事件，前端据此清空工程相关状态
+    closeProject();
+    replyOk(queryId, persistent, QJsonObject());
+}
+
+void EditorView::handleRecentList(qint64 queryId, bool persistent)
+{
+    QJsonArray items;
+    for(const QString& root : recentProjects())
+    {
+        const QFileInfo info(root);
+        QJsonObject item;
+        item.insert(QStringLiteral("path"), QDir::toNativeSeparators(root));
+        item.insert(QStringLiteral("name"), info.fileName());
+        ///目录可能已被删除/移动，前端据此置灰
+        item.insert(QStringLiteral("exists"), info.isDir());
+        items.append(item);
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("items"), items);
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleRecentOpen(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    const QString root = param.value(QStringLiteral("path")).toString();
+    if(root.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_PARAM"),
+                  QStringLiteral("缺少工程路径"));
+        return;
+    }
+
+    ///目录已不存在：顺手从最近列表里移除
+    if(! QFileInfo(root).isDir())
+    {
+        forgetProject(root);
+        replyFail(queryId, persistent, QStringLiteral("E_NO_DIR"),
+                  QStringLiteral("目录不存在：%1").arg(QDir::toNativeSeparators(root)));
+        return;
+    }
+
+    QString error;
+    if(! openProjectPath(root, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OPEN_PROJECT"), error);
+        return;
+    }
+
+    replyOk(queryId, persistent, m_project.describe());
+}
+
+void EditorView::handleRecentClear(qint64 queryId, bool persistent)
+{
+    clearRecentProjects();
+    replyOk(queryId, persistent, QJsonObject());
+}
+
+void EditorView::handleDirList(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    QString error;
+    const QJsonObject result =
+        m_project.listDir(param.value(QStringLiteral("relPath")).toString(), error);
+
+    if(result.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_LIST"), error);
+        return;
+    }
+
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleFileRead(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    QString absPath;
+    const QString absParam = param.value(QStringLiteral("path")).toString();
+
+    if(! absParam.isEmpty())
+    {
+        ///外部变更重载：前端传绝对路径，同样必须落在工程内
+        if(! m_project.contains(absParam, absPath))
+        {
+            replyFail(queryId, persistent, QStringLiteral("E_OUT_OF_PROJECT"),
+                      QStringLiteral("路径不在工程内"));
+            return;
+        }
+    }
+    else if(! m_project.toAbsolute(param.value(QStringLiteral("relPath")).toString(), absPath))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OUT_OF_PROJECT"),
+                  QStringLiteral("路径不在工程内"));
+        return;
+    }
+
+    ///前端「仍然打开」时忽略二进制判定，强制按文本解码
+    const bool force = param.value(QStringLiteral("force")).toBool();
+
+    ///二进制文件不读内容：返回标签页提示数据
+    if(! force && FileService::isBinaryFile(absPath))
+    {
+        m_path = QFileInfo(absPath).absoluteFilePath();
+        m_dirty = false;
+        emit documentStateChanged(m_path, false);
+        replyOk(queryId, persistent, makeBinaryPayload(absPath));
+        return;
+    }
+
+    FileData data;
+    QString error;
+    if(! readIntoState(absPath, &data, error, force))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OPEN"), error);
+        return;
+    }
+
+    m_project.watchFile(absPath);
+
+    emit documentStateChanged(m_path, false);
+
+    QJsonObject result;
+    result.insert(QStringLiteral("path"), m_path);
+    result.insert(QStringLiteral("content"), data.content);
+    result.insert(QStringLiteral("encoding"), data.encoding);
+    result.insert(QStringLiteral("eol"), data.eol);
+    result.insert(QStringLiteral("mtime"), QJsonValue(data.mtime));
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleReadImage(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    QString absPath;
+    const QString absParam = param.value(QStringLiteral("path")).toString();
+
+    if(! absParam.isEmpty())
+    {
+        if(! m_project.contains(absParam, absPath))
+        {
+            replyFail(queryId, persistent, QStringLiteral("E_OUT_OF_PROJECT"),
+                      QStringLiteral("路径不在工程内"));
+            return;
+        }
+    }
+    else if(! m_project.toAbsolute(param.value(QStringLiteral("relPath")).toString(), absPath))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OUT_OF_PROJECT"),
+                  QStringLiteral("路径不在工程内"));
+        return;
+    }
+
+    QJsonObject payload;
+    QString error;
+    if(! readImagePayload(absPath, &payload, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_IMAGE"), error);
+        return;
+    }
+
+    m_path = QFileInfo(absPath).absoluteFilePath();
+    m_dirty = false;
+    emit documentStateChanged(m_path, false);
+
+    replyOk(queryId, persistent, payload);
 }
 
 void EditorView::handleSave(qint64 queryId, bool persistent, const QVariantMap& param)
@@ -233,6 +901,9 @@ void EditorView::handleSave(qint64 queryId, bool persistent, const QVariantMap& 
     m_eol = input.eol;
     m_mtime = output.mtime;
     m_dirty = false;
+
+    ///保存后的文件也要监听，外部再改动时才能提示
+    m_project.watchFile(m_path);
 
     emit documentStateChanged(m_path, false);
 
@@ -279,6 +950,279 @@ void EditorView::handleDirty(qint64 queryId, bool persistent, const QVariantMap&
     replyOk(queryId, persistent, QJsonObject());
 }
 
+void EditorView::handleFileCreate(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const QString relDir = param.value(QStringLiteral("relDir")).toString();
+    const QString name = param.value(QStringLiteral("name")).toString();
+    const bool isDir = param.value(QStringLiteral("isDir")).toBool();
+
+    QString absPath;
+    QString error;
+    if(! m_project.createEntry(relDir, name, isDir, absPath, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_CREATE"), error);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("relPath"), m_project.toRelative(absPath));
+    result.insert(QStringLiteral("path"), QDir::fromNativeSeparators(absPath));
+    result.insert(QStringLiteral("isDir"), isDir);
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleFileRename(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const QString relPath = param.value(QStringLiteral("relPath")).toString();
+    const QString newName = param.value(QStringLiteral("newName")).toString();
+
+    QString oldPath;
+    if(! m_project.toAbsolute(relPath, oldPath))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OUT_OF_PROJECT"),
+                  QStringLiteral("路径不在工程内"));
+        return;
+    }
+
+    QString absPath;
+    QString error;
+    if(! m_project.renameEntry(relPath, newName, absPath, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_RENAME"), error);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("oldPath"), QDir::fromNativeSeparators(oldPath));
+    result.insert(QStringLiteral("path"), QDir::fromNativeSeparators(absPath));
+    result.insert(QStringLiteral("relPath"), m_project.toRelative(absPath));
+    result.insert(QStringLiteral("oldRelPath"), relPath);
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleFileTrash(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const QString relPath = param.value(QStringLiteral("relPath")).toString();
+
+    QString absPath;
+    QString error;
+    if(! m_project.trashEntry(relPath, absPath, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_TRASH"), error);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("relPath"), relPath);
+    result.insert(QStringLiteral("path"), QDir::fromNativeSeparators(absPath));
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleFileReveal(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    QString absPath;
+    if(! m_project.toAbsolute(param.value(QStringLiteral("relPath")).toString(), absPath))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OUT_OF_PROJECT"),
+                  QStringLiteral("路径不在工程内"));
+        return;
+    }
+
+#ifdef Q_OS_WIN
+    const bool ok = QProcess::startDetached(
+        QStringLiteral("explorer.exe"),
+        {QStringLiteral("/select,"), QDir::toNativeSeparators(absPath)});
+#else
+    const bool ok = QProcess::startDetached(QStringLiteral("xdg-open"),
+                                            {QFileInfo(absPath).absolutePath()});
+#endif
+
+    if(! ok)
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_REVEAL"),
+                  QStringLiteral("无法打开资源管理器"));
+        return;
+    }
+
+    replyOk(queryId, persistent, QJsonObject());
+}
+
+void EditorView::handleOpenUrl(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    const QUrl url(param.value(QStringLiteral("url")).toString());
+    const QString scheme = url.scheme().toLower();
+
+    if(! url.isValid()
+        || (scheme != QStringLiteral("http")
+            && scheme != QStringLiteral("https")
+            && scheme != QStringLiteral("mailto")))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_URL"),
+                  QStringLiteral("不支持的链接：%1").arg(url.toString()));
+        return;
+    }
+
+    if(! QDesktopServices::openUrl(url))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_OPEN_URL"),
+                  QStringLiteral("无法用系统浏览器打开链接"));
+        return;
+    }
+
+    replyOk(queryId, persistent, QJsonObject());
+}
+
+void EditorView::handleProjectSearch(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const QString query = param.value(QStringLiteral("query")).toString();
+    const QString mode = param.value(QStringLiteral("mode"), QStringLiteral("content")).toString();
+    const int maxResults = param.value(QStringLiteral("maxResults"), 400).toInt();
+
+    QString error;
+    const QJsonObject result = m_project.search(query, mode, maxResults, error);
+
+    if(result.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_SEARCH"), error);
+        return;
+    }
+
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleWorkspaceSave(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    ///先读取现有配置，保留用户手写字段；只覆盖前端管理的状态
+    QJsonObject state = m_project.loadWorkspace();
+    const QJsonObject input = QJsonObject::fromVariantMap(param);
+
+    ///路径统一换算成工程内相对路径，工程整体搬迁后仍能恢复
+    QJsonArray tabs;
+    const QJsonArray inputTabs = input.value(QStringLiteral("tabs")).toArray();
+    for(const QJsonValue& value : inputTabs)
+    {
+        if(! value.isObject())
+        {
+            continue;
+        }
+
+        QJsonObject tab = value.toObject();
+        QString absPath;
+        if(! m_project.contains(tab.value(QStringLiteral("path")).toString(), absPath))
+        {
+            continue;
+        }
+
+        const QString relPath = m_project.toRelative(absPath);
+        if(relPath.isEmpty())
+        {
+            continue;
+        }
+
+        tab.remove(QStringLiteral("path"));
+        tab.insert(QStringLiteral("relPath"), relPath);
+        tabs.append(tab);
+    }
+
+    state.insert(QStringLiteral("tabs"), tabs);
+    state.insert(QStringLiteral("version"), 1);
+
+    const QString active = input.value(QStringLiteral("active")).toString();
+    QString absActive;
+    if(! active.isEmpty() && m_project.contains(active, absActive))
+    {
+        const QString relActive = m_project.toRelative(absActive);
+        if(relActive.isEmpty())
+        {
+            state.remove(QStringLiteral("active"));
+        }
+        else
+        {
+            state.insert(QStringLiteral("active"), relActive);
+        }
+    }
+    else
+    {
+        state.remove(QStringLiteral("active"));
+    }
+
+    if(input.contains(QStringLiteral("sidebar")))
+    {
+        state.insert(QStringLiteral("sidebar"), input.value(QStringLiteral("sidebar")));
+    }
+
+    QString error;
+    if(! m_project.saveWorkspace(state, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_WORKSPACE"), error);
+        return;
+    }
+
+    replyOk(queryId, persistent, QJsonObject());
+}
+
+void EditorView::handleActivate(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    m_path = param.value(QStringLiteral("path")).toString();
+
+    if(param.contains(QStringLiteral("encoding")))
+    {
+        m_encoding = param.value(QStringLiteral("encoding")).toString();
+    }
+
+    if(param.contains(QStringLiteral("eol")))
+    {
+        m_eol = param.value(QStringLiteral("eol")).toString();
+    }
+
+    m_dirty = param.value(QStringLiteral("dirty")).toBool();
+    emit documentStateChanged(m_path, m_dirty);
+
+    replyOk(queryId, persistent, QJsonObject());
+}
+
 void EditorView::handleCursor(qint64 queryId, bool persistent, const QVariantMap& param)
 {
     const int line = param.value(QStringLiteral("line")).toInt();
@@ -297,6 +1241,123 @@ void EditorView::handleEventListen(qint64 queryId, bool persistent)
     replyOk(queryId, persistent, result);
 
     flushPendingEvents();
+}
+
+void EditorView::handleLspMessage(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    const QString json = param.value(QStringLiteral("json")).toString();
+    const QJsonObject response = m_lua.handleMessage(json);
+
+    if(response.isEmpty())
+    {
+        ///通知类报文没有响应，只确认已接收
+        QJsonObject result;
+        result.insert(QStringLiteral("accepted"), true);
+        replyOk(queryId, persistent, result);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("json"), toCompactJson(response));
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleLspReloadApi(qint64 queryId, bool persistent)
+{
+    m_lua.reloadApi();
+
+    QJsonObject result;
+    result.insert(QStringLiteral("reloaded"), true);
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleRunStart(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    const QString path = param.value(QStringLiteral("path")).toString();
+    if(path.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_FILE"),
+                  QStringLiteral("缺少文件路径"));
+        return;
+    }
+
+    const QString projectRoot = m_project.isOpen() ? m_project.root() : QString();
+    const QString name = param.value(QStringLiteral("name")).toString();
+
+    ///按扩展名确定语言，缺少 launch.json 配置时用于兜底查找解释器
+    const QString language = QFileInfo(path).suffix().toLower();
+    if(language.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_UNSUPPORTED"),
+                  QStringLiteral("无法根据扩展名确定运行方式"));
+        return;
+    }
+
+    QString interpreter;
+    RunService::StartError errorCode = RunService::StartError::None;
+    QString error;
+
+    if(! m_run.start(path, projectRoot, language, name, &interpreter, &errorCode, error))
+    {
+        QString code = QStringLiteral("E_FAIL");
+        if(errorCode == RunService::StartError::NoFile)
+        {
+            code = QStringLiteral("E_NO_FILE");
+        }
+        else if(errorCode == RunService::StartError::NoInterpreter)
+        {
+            code = QStringLiteral("E_NO_INTERPRETER");
+        }
+        else if(errorCode == RunService::StartError::NoConfig)
+        {
+            code = QStringLiteral("E_NO_CONFIG");
+        }
+
+        replyFail(queryId, persistent, code, error);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("started"), true);
+    result.insert(QStringLiteral("interpreter"), interpreter);
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleRunConfigs(qint64 queryId, bool persistent)
+{
+    const QString projectRoot = m_project.isOpen() ? m_project.root() : QString();
+
+    bool exists = false;
+    QString error;
+    const QJsonArray configs = m_run.configs(projectRoot, &exists, error);
+
+    if(! error.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_FAIL"), error);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("exists"), exists);
+    result.insert(QStringLiteral("configs"), configs);
+
+    if(! projectRoot.isEmpty())
+    {
+        result.insert(QStringLiteral("path"),
+                      QDir::fromNativeSeparators(QDir(projectRoot).filePath(QStringLiteral("launch.json"))));
+    }
+
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleRunStop(qint64 queryId, bool persistent)
+{
+    const bool wasRunning = m_run.isRunning();
+    m_run.stop();
+
+    QJsonObject result;
+    result.insert(QStringLiteral("stopped"), wasRunning);
+    replyOk(queryId, persistent, result);
 }
 
 void EditorView::replyOk(qint64 queryId, bool persistent, const QJsonObject& result)

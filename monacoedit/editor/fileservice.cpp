@@ -29,7 +29,24 @@ bool FileService::isBinary(const QByteArray& bytes)
     return false;
 }
 
-bool FileService::read(const QString& path, FileData* out, QString& error)
+bool FileService::isBinaryFile(const QString& path, qint64* size)
+{
+    QFile file(path);
+    if(! file.open(QIODevice::ReadOnly))
+    {
+        return false;
+    }
+
+    const QByteArray head = file.read(8192);
+    if(size)
+    {
+        *size = file.size();
+    }
+
+    return isBinary(head);
+}
+
+bool FileService::read(const QString& path, FileData* out, QString& error, bool force)
 {
     if(! out)
     {
@@ -57,7 +74,7 @@ bool FileService::read(const QString& path, FileData* out, QString& error)
         return true;
     }
 
-    if(isBinary(raw))
+    if(! force && isBinary(raw))
     {
         error = QStringLiteral("不支持编辑二进制文件");
         return false;

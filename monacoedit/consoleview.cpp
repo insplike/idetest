@@ -1,23 +1,28 @@
 #include "consoleview.h"
 
 #include <QCoreApplication>
-#include <QFontDatabase>
 #include <QMutex>
 #include <QMutexLocker>
-#include <QPlainTextEdit>
 #include <QPointer>
 #include <QTime>
+#include <QVector>
 
 namespace {
 
-///输出框，只在 GUI 线程访问
-QPointer<QPlainTextEdit> g_output;
+///当前输出收集器，只在 GUI 线程访问
+QPointer<ConsoleView> g_console;
 
-///视图创建之前（如 CEF 初始化阶段）的日志先缓存，等视图就绪后再补进去
+struct LogRecord
+{
+    QString level;
+    QString time;
+    QString text;
+};
+
+///收集器创建之前（如 CEF 初始化阶段）的日志先缓存，等创建后补发
 QMutex g_backlogMutex;
-QStringList g_backlog;
+QVector<LogRecord> g_backlog;
 const int kBacklogLimit = 2000;
-const int kOutputBlockLimit = 5000;
 
 QtMessageHandler g_prevHandler = nullptr;
 bool g_handlerInstalled = false;
@@ -26,59 +31,55 @@ QString messageLevelName(QtMsgType type)
 {
     switch (type)
     {
-    case QtDebugMsg:    return QStringLiteral("DEBUG");
-    case QtInfoMsg:     return QStringLiteral("INFO");
-    case QtWarningMsg:  return QStringLiteral("WARN");
-    case QtCriticalMsg: return QStringLiteral("ERROR");
-    case QtFatalMsg:    return QStringLiteral("FATAL");
+    case QtDebugMsg:    return QStringLiteral("debug");
+    case QtInfoMsg:     return QStringLiteral("info");
+    case QtWarningMsg:  return QStringLiteral("warn");
+    case QtCriticalMsg: return QStringLiteral("error");
+    case QtFatalMsg:    return QStringLiteral("fatal");
     }
 
-    return QStringLiteral("LOG");
-}
-
-QString formatOutputLine(const QString& level, const QString& text)
-{
-    return QStringLiteral("%1 [%2] %3")
-        .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), level, text);
+    return QStringLiteral("info");
 }
 
 ///缓存有上限，避免长时间无界面时无限增长
-void appendToBacklog(const QString& line)
+void appendToBacklog(const LogRecord& record)
 {
     QMutexLocker locker(&g_backlogMutex);
     if(g_backlog.size() >= kBacklogLimit)
     {
         g_backlog.removeFirst();
     }
-    g_backlog.append(line);
+    g_backlog.append(record);
 }
 
-///把日志投递到 GUI 线程；输出视图未就绪时先入缓存
-void postToOutput(const QString& line)
+///把日志投递到 GUI 线程；收集器未就绪时先入缓存
+void postToOutput(const QString& level, const QString& text)
 {
+    const QString time = QTime::currentTime().toString(QStringLiteral("HH:mm:ss"));
+
     ///QApplication 尚未创建（CEF 初始化阶段）时无法跨线程投递
     if(! QCoreApplication::instance())
     {
-        appendToBacklog(line);
+        appendToBacklog({level, time, text});
         return;
     }
 
-    QMetaObject::invokeMethod(qApp, [line]()
+    QMetaObject::invokeMethod(qApp, [level, time, text]()
     {
-        if(g_output)
+        if(g_console)
         {
-            g_output->appendPlainText(line);
+            g_console->appendLog(level, time, text);
             return;
         }
 
-        appendToBacklog(line);
+        appendToBacklog({level, time, text});
     }, Qt::QueuedConnection);
 }
 
 ///转发 Qt 日志（含 CEF 线程的 qDebug/qWarning），同时保留原处理器
 void outputMessageHandler(QtMsgType type, const QMessageLogContext& context, const QString& msg)
 {
-    postToOutput(formatOutputLine(messageLevelName(type), msg));
+    postToOutput(messageLevelName(type), msg);
 
     if(g_prevHandler)
     {
@@ -88,38 +89,35 @@ void outputMessageHandler(QtMsgType type, const QMessageLogContext& context, con
 
 } // namespace
 
-ConsoleView::ConsoleView(QWidget* parent)
-    : QDockWidget(QStringLiteral("输出"), parent)
+ConsoleView::ConsoleView(QObject* parent)
+    : QObject(parent)
 {
-    setObjectName(QStringLiteral("outputDock"));
+    g_console = this;
 
-    m_output = new QPlainTextEdit(this);
-    m_output->setReadOnly(true);
-    m_output->setMaximumBlockCount(kOutputBlockLimit);
-    m_output->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_output->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    m_output->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    setWidget(m_output);
-
-    g_output = m_output;
-    appendLine(QStringLiteral("程序输出视图已就绪"));
-
-    ///补回视图创建之前缓存的日志
-    QStringList backlog;
+    ///收集器创建前缓存的日志先接过来，等连接好信号再补发（见 flushBacklog）
+    QMutexLocker locker(&g_backlogMutex);
+    for(const LogRecord& record : g_backlog)
     {
-        QMutexLocker locker(&g_backlogMutex);
-        backlog.swap(g_backlog);
+        m_backlog.append(QStringList{record.level, record.time, record.text});
     }
-    for(const QString& line : backlog)
+    g_backlog.clear();
+}
+
+void ConsoleView::flushBacklog()
+{
+    const QVector<QStringList> backlog = m_backlog;
+    m_backlog.clear();
+
+    for(const QStringList& record : backlog)
     {
-        m_output->appendPlainText(line);
+        emit logLine(record.value(0), record.value(1), record.value(2));
     }
 }
 
 ConsoleView::~ConsoleView()
 {
-    ///输出框即将销毁，之后不要再往里写
-    g_output = nullptr;
+    ///收集器即将销毁，之后不要再往里写
+    g_console = nullptr;
 
     ///恢复原有日志处理器（g_prevHandler 为空表示恢复 Qt 默认处理器）
     if(g_handlerInstalled)
@@ -141,32 +139,32 @@ void ConsoleView::installMessageHandler()
     g_prevHandler = qInstallMessageHandler(outputMessageHandler);
 }
 
+void ConsoleView::appendLog(const QString& level, const QString& time, const QString& text)
+{
+    emit logLine(level, time, text);
+}
+
 void ConsoleView::appendLine(const QString& text)
 {
-    if(! m_output)
-    {
-        return;
-    }
-
-    m_output->appendPlainText(
-        QStringLiteral("%1 %2")
-            .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), text));
+    emit logLine(QStringLiteral("info"),
+                 QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), text);
 }
 
 void ConsoleView::appendJavaScriptLog(int level, const QString& message,
                                       const QString& source, int line)
 {
     ///level 对应 cef_log_severity_t：0/1 调试、2 信息、3 警告、4 错误、5 致命
-    QString levelName = QStringLiteral("JS-DEBUG");
+    QString levelName = QStringLiteral("debug");
     switch(level)
     {
-    case 2:  levelName = QStringLiteral("JS-INFO");  break;
-    case 3:  levelName = QStringLiteral("JS-WARN");  break;
-    case 4:  levelName = QStringLiteral("JS-ERROR"); break;
-    case 5:  levelName = QStringLiteral("JS-FATAL"); break;
+    case 2:  levelName = QStringLiteral("info");  break;
+    case 3:  levelName = QStringLiteral("warn");  break;
+    case 4:  levelName = QStringLiteral("error"); break;
+    case 5:  levelName = QStringLiteral("fatal"); break;
     default: break;
     }
 
-    appendLine(QStringLiteral("[%1] %2:%3 %4")
-                   .arg(levelName, source).arg(line).arg(message));
+    emit logLine(levelName,
+                 QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
+                 QStringLiteral("[JS] %1:%2 %3").arg(source).arg(line).arg(message));
 }

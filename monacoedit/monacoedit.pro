@@ -32,19 +32,44 @@ SOURCES += \
     mainwindow.cpp \
     consoleview.cpp \
     editor/editorview.cpp \
-    editor/fileservice.cpp
+    editor/fileservice.cpp \
+    editor/projectservice.cpp \
+    editor/runservice.cpp \
+    editor/luaservice/lulexer.cpp \
+    editor/luaservice/document.cpp \
+    editor/luaservice/declcollector.cpp \
+    editor/luaservice/projectindex.cpp \
+    editor/luaservice/providerutils.cpp \
+    editor/luaservice/providers.cpp \
+    editor/luaservice/providers2.cpp \
+    editor/luaservice/languageservice.cpp \
+    editor/luaservice/lspdispatcher.cpp
 
 HEADERS += \
     mainwindow.h \
     consoleview.h \
     editor/editorview.h \
     editor/fileservice.h \
+    editor/projectservice.h \
+    editor/runservice.h \
     editor/filedata.h \
-    editor/protocol.h
+    editor/protocol.h \
+    editor/luaservice/luatoken.h \
+    editor/luaservice/lulexer.h \
+    editor/luaservice/document.h \
+    editor/luaservice/declcollector.h \
+    editor/luaservice/projectindex.h \
+    editor/luaservice/providerutils.h \
+    editor/luaservice/providers.h \
+    editor/luaservice/providers2.h \
+    editor/luaservice/languageservice.h \
+    editor/luaservice/lspdispatcher.h
 
 win32 {
     # 源码为 UTF-8（含中文注释），MSVC 需要显式指定，否则按本地代码页解析会报 C2447/C2001
     QMAKE_CXXFLAGS += /utf-8
+    # SHFileOperationW：删除到回收站
+    LIBS += -lshell32
 }
 
 # 运行时依赖（Qt / CEF / web）的部署见项目根目录 deploy.cmd

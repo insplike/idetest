@@ -119,6 +119,13 @@ export function attachLuaLint(monaco, editor)
             return;
         }
 
+        ///只有 Lua 文档才做语法检查，其他语言清掉旧标记
+        if(model.getLanguageId() !== 'lua')
+        {
+            monaco.editor.setModelMarkers(model, 'lua', []);
+            return;
+        }
+
         if(model.getValueLength() > MAX_LINT_SIZE)
         {
             monaco.editor.setModelMarkers(model, 'lua', []);

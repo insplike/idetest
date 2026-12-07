@@ -1,0 +1,82 @@
+#ifndef PROJECTSERVICE_H
+#define PROJECTSERVICE_H
+
+#include <QtCore>
+#include <QFileSystemWatcher>
+
+///工程根管理：持有工程目录、做路径越界校验、提供工程内文件操作与变更监听
+class ProjectService : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit ProjectService(QObject* parent = nullptr);
+
+    ///打开工程根目录；成功后 root() 为规范化后的绝对路径
+    bool open(const QString& root, QString& error);
+    void close();
+
+    bool isOpen() const { return ! m_root.isEmpty(); }
+    QString root() const { return m_root; }
+    QString name() const;
+
+    ///工程信息（root/name），用于回传给前端
+    QJsonObject describe() const;
+
+    ///列出 relPath 对应的单层子项；失败返回空对象并写入 error
+    QJsonObject listDir(const QString& relPath, QString& error);
+
+    ///把工程内相对路径解析为绝对路径；越界时返回 false
+    bool toAbsolute(const QString& relPath, QString& absPath) const;
+
+    ///校验一个绝对路径是否位于工程内（文件被外部修改后重载时用）
+    bool contains(const QString& path, QString& absPath) const;
+
+    ///绝对路径转工程内相对路径；不在工程内时返回空串
+    QString toRelative(const QString& absPath) const;
+
+    ///在 relDir 下新建文件或文件夹，成功时回传绝对路径
+    bool createEntry(const QString& relDir, const QString& name, bool isDir,
+                     QString& absPath, QString& error);
+
+    ///重命名 relPath，成功时回传新的绝对路径
+    bool renameEntry(const QString& relPath, const QString& newName,
+                     QString& absPath, QString& error);
+
+    ///删除到回收站，成功时回传被删除项的绝对路径
+    bool trashEntry(const QString& relPath, QString& absPath, QString& error);
+
+    ///全局搜索：mode = name（文件名）| content（文件内容）
+    QJsonObject search(const QString& query, const QString& mode,
+                       int maxResults, QString& error);
+
+    ///读取工作区状态（工程根下 .monacoedit.json）；不存在返回空对象
+    QJsonObject loadWorkspace() const;
+    ///写入工作区状态（原子写入）
+    bool saveWorkspace(const QJsonObject& state, QString& error);
+
+    ///监听某个目录（通常由 dir.list 自动触发）
+    void watchDir(const QString& absPath);
+    ///监听某个文件（打开或保存后调用）
+    void watchFile(const QString& absPath);
+
+signals:
+    void dirChanged(const QString& relPath);
+    void fileChanged(const QString& absPath);
+
+private slots:
+    void onDirectoryChanged(const QString& absPath);
+    void onFileChanged(const QString& absPath);
+
+private:
+    static bool isValidName(const QString& name, QString& error);
+
+    ///目录内容指纹：忽略隐藏的工作区文件，用于过滤自身写入引发的目录变更
+    QString dirSignature(const QString& absPath) const;
+
+    QString m_root;
+    QFileSystemWatcher m_watcher;
+    QHash<QString, QString> m_dirSignatures;
+};
+
+#endif // PROJECTSERVICE_H
