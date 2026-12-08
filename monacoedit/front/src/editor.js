@@ -7,6 +7,8 @@ import { detectLanguage, defaultFileName, imageMime } from './language.js';
 ///宿主接口集中定义：方法名和参数结构只在这里出现一次，便于查看与修改
 const hostApi = {
     openDialog: () => request('file.openDialog'),
+    ///按绝对路径打开任意文件（最近文件使用，不受工程范围限制）
+    openPath: (path) => request('file.openPath', { path }),
     read: (relPath) => request('file.read', { relPath }),
     ///图片预览：按工程内相对路径读取 base64
     readImage: (relPath) => request('file.readImage', { relPath }),
@@ -34,7 +36,7 @@ function warn(error)
     console.warn(error && error.message ? error.message : error);
 }
 
-export function createEditorSession(monaco, container, tabBar)
+export function createEditorSession(monaco, container, tabBar, { onDocOpened = null } = {})
 {
     const editor = monaco.editor.create(container, {
         value: '',
@@ -543,6 +545,12 @@ export function createEditorSession(monaco, container, tabBar)
         if(path && docs.has(path))
         {
             activate(path);
+            ///重新激活也算一次使用，用于刷新“最近打开”顺序
+            if(onDocOpened)
+            {
+                onDocOpened(docs.get(path));
+            }
+
             return docs.get(path);
         }
 
@@ -552,6 +560,12 @@ export function createEditorSession(monaco, container, tabBar)
                 ? createBinaryDoc(path, file.message || '二进制文件不支持预览')
                 : createDoc(file));
         activate(doc.id);
+
+        if(onDocOpened)
+        {
+            onDocOpened(doc);
+        }
+
         return doc;
     }
 
@@ -564,6 +578,13 @@ export function createEditorSession(monaco, container, tabBar)
             return null;
         }
 
+        return openFile(result);
+    }
+
+    ///最近文件：按绝对路径打开，可跨工程
+    async function openPath(absPath)
+    {
+        const result = await hostApi.openPath(absPath);
         return openFile(result);
     }
 
@@ -878,6 +899,49 @@ export function createEditorSession(monaco, container, tabBar)
             hostApi.dirty(false).catch(warn);
             syncHost(doc);
         }
+    }
+
+    ///替换前把已打开文档的内容快照交给宿主：宿主只对这些文件回传替换结果，不写盘
+    function openFileContents()
+    {
+        const files = [];
+        docs.forEach((doc) =>
+        {
+            if(doc.path && doc.model)
+            {
+                files.push({ path: doc.path, content: doc.model.getValue() });
+            }
+        });
+        return files;
+    }
+
+    ///把宿主回传的替换结果写回编辑器缓冲区，保持未保存状态（用户 Ctrl+S 才落盘）
+    function applyReplaceFiles(files)
+    {
+        let changed = 0;
+
+        (files || []).forEach((file) =>
+        {
+            const doc = file && file.path ? docs.get(file.path) : null;
+            if(! doc || ! doc.model || typeof file.content !== 'string')
+            {
+                return;
+            }
+
+            if(doc.model.getValue() === file.content)
+            {
+                return;
+            }
+
+            ///整篇替换为一次可撤销编辑；内容变更由 handleContentChanged 计算 dirty
+            doc.model.pushEditOperations([], [{
+                range: doc.model.getFullModelRange(),
+                text: file.content,
+            }], () => null);
+            ++changed;
+        });
+
+        return changed;
     }
 
     ///导出当前标签与光标快照，供工作区记忆保存
@@ -1230,6 +1294,19 @@ export function createEditorSession(monaco, container, tabBar)
         editor.pushUndoStop();
     }
 
+    ///F2：调用 Monaco 原生重命名；Lua 的编辑范围由 LSP 计算，可跨文件替换
+    async function renameSymbol()
+    {
+        const action = editor.getAction('editor.action.rename');
+        if(! action)
+        {
+            warn('当前文件不支持重命名');
+            return;
+        }
+
+        await action.run();
+    }
+
     ///编辑器动作集中在一张表里，便于查看与扩展
     const actions = [
         {
@@ -1261,6 +1338,17 @@ export function createEditorSession(monaco, container, tabBar)
             label: '转到定义',
             keybindings: [monaco.KeyCode.F12],
             run: goToDefinition,
+        },
+        {
+            id: 'editor.renameSymbol',
+            label: '重命名符号',
+            keybindings: [monaco.KeyCode.F2],
+            run: renameSymbol,
+        },
+        {
+            id: 'lua.reloadApi',
+            label: '重载 Lua API 存根',
+            run: () => request('lsp.reloadApi'),
         },
         {
             id: 'editor.goBack',
@@ -1473,6 +1561,7 @@ export function createEditorSession(monaco, container, tabBar)
         setLsp,
         open,
         openByRelPath,
+        openPath,
         openPreview,
         save,
         saveAs,
@@ -1484,6 +1573,8 @@ export function createEditorSession(monaco, container, tabBar)
         renamePath,
         closeByPath,
         handleExternalChange,
+        openFileContents,
+        applyReplaceFiles,
         getState,
         getActiveDocument,
         listTabs,

@@ -16,6 +16,7 @@ import { createSearchPanel } from './search.js';
 import { createTabBar } from './tabs.js';
 import { createBreadcrumb } from './breadcrumb.js';
 import { createEditorsPicker } from './editors-picker.js';
+import { createCommandCenter } from './quickopen.js';
 import { createMenuBar } from './menubar.js';
 import { createMarkdownPreview } from './markdown-preview.js';
 import { createOutputPanel } from './outputpanel.js';
@@ -133,6 +134,7 @@ const tabBar = createTabBar(document.getElementById('tab-bar'), {
     onClose: (id) => session.close(id).catch(reportError),
     onCloseOthers: (id) => session.closeOthers(id).catch(reportError),
     onCloseAll: () => session.closeAll().catch(reportError),
+    resolvePath: resolveAbsolutePath,
 });
 
 const editorsPicker = createEditorsPicker(document.getElementById('tab-list-btn'), {
@@ -171,9 +173,14 @@ createMenuBar(document.getElementById('menu-bar'), {
     onStop: () => stopRun(),
     onOpenLaunchConfig: () => openLaunchConfig().catch(reportError),
     isRunning: () => runState.running,
+    getRecentFileItems: readRecentFileItems,
+    onOpenRecentFile: (path) => session.openPath(path).catch(reportError),
+    onClearRecentFiles: clearRecentFiles,
 });
 
-session = createEditorSession(monaco, document.getElementById('editor-host'), tabBar);
+session = createEditorSession(monaco, document.getElementById('editor-host'), tabBar, {
+    onDocOpened: recordRecentFile,
+});
 
 ///进程内 Lua LSP：补全/悬停/签名/诊断 + 前端动态补全注册
 const lspClient = createLspClient(monaco);
@@ -202,6 +209,9 @@ const runView = createRunView(document.getElementById('sidebar-run'), {
     onCreateLaunchFile: () => openLaunchConfig().catch(reportError),
     onOpenLaunchFile: () => openLaunchConfig().catch(reportError),
 });
+
+///运行视图常驻显示当前文件与工作路径
+runView.setCurrentFile(resolveAbsolutePath((session.getState().active || '')));
 
 ///打开工程根 launch.json（不存在则创建）；新建的空文件写入模板
 async function openLaunchConfig()
@@ -462,6 +472,18 @@ const search = createSearchPanel(searchPanel, {
         const doc = await session.openByRelPath(relPath);
         session.reveal(doc, line, column, keyword);
     },
+    openFiles: () => session.openFileContents(),
+    applyReplaceFiles: (files) => session.applyReplaceFiles(files),
+});
+
+///顶部常驻命令中心：输入框固定在菜单栏中央，Ctrl+P 搜文件、F1 执行命令
+const commandCenter = createCommandCenter({
+    host: document.getElementById('menu-bar'),
+    onOpenFile: (relPath) => session.openByRelPath(relPath),
+    getCommands: () => session.editor.getSupportedActions(),
+    focusEditor: () => session.editor.focus(),
+    resolvePath: resolveAbsolutePath,
+    getRecentFiles: readRecentFiles,
 });
 
 function switchSidebarPanel(panel)
@@ -525,6 +547,26 @@ document.addEventListener('keydown', (event) =>
             session.nextTab();
         }
     }
+    ///Ctrl+P 快速打开文件：浏览器默认为打印，必须拦掉
+    else if(event.key.toLowerCase() === 'p')
+    {
+        event.preventDefault();
+        commandCenter.openFiles();
+    }
+}, true);
+
+///F1 命令面板：定位到顶部常驻输入框并展开命令列表
+document.addEventListener('keydown', (event) =>
+{
+    if(event.key !== 'F1')
+    {
+        return;
+    }
+
+    event.preventDefault();
+    ///Monaco 在编辑器容器上监听 keydown，不阻止冒泡时它还会弹出内置命令面板（位置不同）
+    event.stopPropagation();
+    commandCenter.openCommands();
 }, true);
 
 ///快捷键：Ctrl+Shift+E 工程、Ctrl+Shift+F 搜索
@@ -553,6 +595,12 @@ document.addEventListener('keydown', (event) =>
     {
         event.preventDefault();
         switchSidebarPanel('run');
+    }
+    ///Ctrl+Shift+P 命令面板：与 F1 一样展开顶部命令列表
+    else if(key === 'p')
+    {
+        event.preventDefault();
+        commandCenter.openCommands();
     }
     ///Markdown 文件：Ctrl+Shift+V 直接开关预览，非 Markdown 不拦截（保留原生粘贴行为）
     else if(key === 'v')
@@ -632,9 +680,10 @@ session.onStateChanged(() =>
 {
     scheduleWorkspaceSave();
 
-    ///切换标签/文件后同步面包屑路径
+    ///切换标签/文件后同步面包屑路径与运行视图的当前文件
     const state = session.getState();
     breadcrumb.setPath(state.active || '');
+    runView.setCurrentFile(resolveAbsolutePath(state.active || ''));
 });
 
 ///同一工程只恢复一次，避免 project.opened 与 project.info 重复触发
@@ -657,6 +706,91 @@ function projectRelPath(absPath, root)
     }
 
     return normalizedPath.slice(normalizedRoot.length + 1);
+}
+
+///相对路径补上工程根得到绝对路径；已是绝对路径（含盘符、UNC、/ 开头）直接返回
+function resolveAbsolutePath(path)
+{
+    if(! path)
+    {
+        return '';
+    }
+
+    const text = String(path);
+    if(/^([a-zA-Z]:[\\/]|[\\/]{2}|\/)/.test(text))
+    {
+        return text;
+    }
+
+    const root = currentProject && currentProject.root ? String(currentProject.root) : '';
+    if(! root)
+    {
+        return text;
+    }
+
+    const sep = root.indexOf('\\') >= 0 && root.indexOf('/') < 0 ? '\\' : '/';
+    return root.replace(/[\\/]+$/, '') + sep + text.replace(/^[\\/]+/, '');
+}
+
+///最近打开的文件（存绝对路径，最新在前）：用于 Ctrl+P 空输入时优先展示
+const RECENT_FILES_KEY = 'monacoedit.recentFiles';
+const RECENT_FILES_LIMIT = 30;
+
+function readRecentFiles()
+{
+    try
+    {
+        const list = JSON.parse(localStorage.getItem(RECENT_FILES_KEY) || '[]');
+        return Array.isArray(list) ? list.filter((item) => typeof item === 'string') : [];
+    }
+    catch(error)
+    {
+        return [];
+    }
+}
+
+function recordRecentFile(doc)
+{
+    if(! doc || ! doc.path)
+    {
+        return;
+    }
+
+    const absolutePath = resolveAbsolutePath(doc.path);
+    if(! absolutePath)
+    {
+        return;
+    }
+
+    const list = readRecentFiles().filter((item) => item !== absolutePath);
+    list.unshift(absolutePath);
+
+    try
+    {
+        localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(list.slice(0, RECENT_FILES_LIMIT)));
+    }
+    catch(error)
+    {
+        ///存储不可用时只影响最近列表，不影响打开文件
+    }
+}
+
+///菜单「最近文件」：不做工程过滤，工程内外的文件都能按绝对路径重新打开
+function readRecentFileItems()
+{
+    return readRecentFiles().map((absolutePath) => ({ path: absolutePath }));
+}
+
+function clearRecentFiles()
+{
+    try
+    {
+        localStorage.removeItem(RECENT_FILES_KEY);
+    }
+    catch(error)
+    {
+        ///忽略存储异常
+    }
 }
 
 function applyProject(project)
@@ -794,6 +928,7 @@ listenEvents((event) =>
     {
         const relPath = (event.data && event.data.relPath) || '';
         tree.refresh(relPath);
+        commandCenter.invalidate();
 
         ///工程根变化意味着 launch.json 可能被新增/删除/修改
         if(relPath === '')
@@ -846,6 +981,9 @@ listenEvents((event) =>
             entryPath,
         });
         appendRunNotice(`> 运行 ${name}（${data.interpreter || 'lua'}）`);
+        ///输出入口绝对路径与工作目录，方便确认 require 基准
+        appendRunNotice(`> 文件：${entryPath || '-'}`);
+        appendRunNotice(`> cwd：${String(data.cwd || '-')}`);
     }
 
     if(event.type === 'run.output')

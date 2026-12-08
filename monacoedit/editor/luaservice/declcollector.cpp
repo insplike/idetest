@@ -574,6 +574,41 @@ private:
         return j;
     }
 
+    ///从右值调用链推断变量类型：`A.B:Make(...)` 取冒号前的类/表，`Foo(...)` 取大写函数名
+    QString valueChainType(int index) const
+    {
+        const Token* first = at(index);
+        if(! first || first->kind != TokenKind::Name
+            || first->text == QLatin1String("require"))
+        {
+            return QString();
+        }
+
+        QString chain = first->text;
+        int j = index + 1;
+
+        while(isOp(j, ".") && at(j + 1) && at(j + 1)->kind == TokenKind::Name)
+        {
+            chain += QLatin1Char('.') + at(j + 1)->text;
+            j += 2;
+        }
+
+        ///冒号调用通常是构造方法，返回冒号前的类/表名
+        if(isOp(j, ":") && at(j + 1) && at(j + 1)->kind == TokenKind::Name
+            && isOp(j + 2, "("))
+        {
+            return chain;
+        }
+
+        ///普通调用只认大写开头的单段函数名，避免把 string.format 之类误判为类型
+        if(isOp(j, "(") && ! chain.contains(QLatin1Char('.')) && first->text.at(0).isUpper())
+        {
+            return chain;
+        }
+
+        return QString();
+    }
+
     int handleLocal(int keywordIndex)
     {
         int j = keywordIndex + 1;
@@ -648,6 +683,10 @@ private:
             else if(const Token* value = at(valueIndex))
             {
                 first.typeName = literalType(*value);
+                if(first.typeName.isEmpty())
+                {
+                    first.typeName = valueChainType(valueIndex);
+                }
             }
         }
 

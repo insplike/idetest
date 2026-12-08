@@ -242,6 +242,12 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
         else
         {
             expandedDirs.delete(relPath);
+
+            ///折叠期间内容可能变化：作废指纹，展开时重新读取
+            if(node.host)
+            {
+                delete node.host.dataset.treeSignature;
+            }
         }
 
         if(node.expanded)
@@ -348,21 +354,25 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
 
         if(! node)
         {
-            return;
+            return Promise.resolve();
         }
 
-        ///根目录始终刷新；子目录折叠时不预加载，展开时会重新读取
+        ///根目录始终刷新；子目录折叠时不预加载，只作废指纹，展开时重新读取
         if(key !== '' && ! node.expanded)
         {
-            return;
+            if(node.host)
+            {
+                delete node.host.dataset.treeSignature;
+            }
+            return Promise.resolve();
         }
 
         if(! node.host)
         {
-            return;
+            return Promise.resolve();
         }
 
-        loadDir(key, node.host, node.depth).catch(reportError);
+        return loadDir(key, node.host, node.depth).catch(reportError);
     }
 
     async function createEntry(relDir, isDir)
@@ -378,10 +388,25 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
             return;
         }
 
+        const dirPath = relDir || '';
+
         try
         {
             await request('file.create', { relDir, name, isDir });
-            refresh(relDir);
+
+            ///新建在折叠的子目录下时先展开，保证新项能显示出来
+            const node = dirNodes.get(dirPath);
+            const row = dirPath ? findRow(dirPath) : null;
+
+            if(node && ! node.expanded && row)
+            {
+                await toggleDir(dirPath, row, node.depth - 1);
+            }
+
+            await refresh(dirPath);
+
+            const relPath = dirPath ? `${dirPath}/${name}` : name;
+            selectRow(findRow(relPath));
         }
         catch(error)
         {

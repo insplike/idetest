@@ -78,6 +78,9 @@ protected:
 
 private:
     void handleOpenDialog(qint64 queryId, bool persistent);
+    ///按绝对路径打开任意文件（最近文件）
+    void handleOpenPath(qint64 queryId, bool persistent, const QVariantMap& param);
+    void openAbsolutePath(qint64 queryId, bool persistent, const QString& path);
     void handleProjectOpenDialog(qint64 queryId, bool persistent);
     void handleProjectInfo(qint64 queryId, bool persistent);
     ///关闭当前工程
@@ -98,6 +101,10 @@ private:
     void handleOpenUrl(qint64 queryId, bool persistent, const QVariantMap& param);
     ///全局搜索（文件名/内容）
     void handleProjectSearch(qint64 queryId, bool persistent, const QVariantMap& param);
+    ///快速打开：返回工程内全部文件列表
+    void handleProjectFiles(qint64 queryId, bool persistent, const QVariantMap& param);
+    ///全局替换（全部替换 / 单处替换）
+    void handleProjectReplace(qint64 queryId, bool persistent, const QVariantMap& param);
     ///保存工作区状态到工程根下 .monacoedit.json
     void handleWorkspaceSave(qint64 queryId, bool persistent, const QVariantMap& param);
     ///切换活动文档时同步路径/编码/换行/脏标记，用于标题栏与状态栏

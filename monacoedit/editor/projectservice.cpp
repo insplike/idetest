@@ -21,6 +21,9 @@
 
 namespace
 {
+///搜索选项定义在 ProjectService 内，这里起别名，避免每个内部函数都写全限定名
+using SearchOptions = ProjectService::SearchOptions;
+
 ///文件树与搜索都跳过的目录（体积大或与编辑无关）
 const QStringList kSkipDirs = {
     QStringLiteral(".git"), QStringLiteral(".svn"), QStringLiteral(".hg"),
@@ -36,11 +39,137 @@ const qint64 kMaxSearchFileSize = 2 * 1024 * 1024; ///< 内容搜索的单文件
 const int kMaxMatchesPerFile = 30;
 const int kSearchTimeoutMs = 20000; ///< ripgrep 搜索超时
 
+///通配符匹配：文件名与相对路径都用 glob 语义
+bool globMatch(const QString& pattern, const QString& text)
+{
+    const QRegularExpression re(QRegularExpression::wildcardToRegularExpression(pattern),
+                                QRegularExpression::CaseInsensitiveOption);
+    return re.match(text).hasMatch();
+}
+
+///把 "*.lua, *.c" 这类过滤列表拆成通配符；含 / 的按相对路径匹配，否则按文件名
+bool matchFilterList(const QString& list, const QString& rel, const QString& name)
+{
+    const QStringList patterns = list.split(QRegularExpression(QStringLiteral("[,;\\s]+")),
+                                            Qt::SkipEmptyParts);
+
+    for(const QString& raw : patterns)
+    {
+        QString pattern = raw.trimmed();
+        if(pattern.isEmpty())
+        {
+            continue;
+        }
+
+        const bool byPath = pattern.contains(QLatin1Char('/'))
+            || pattern.contains(QLatin1Char('\\'));
+        pattern.replace(QLatin1Char('\\'), QLatin1Char('/'));
+
+        if(globMatch(pattern, byPath ? rel : name))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+///包含/排除过滤：include 非空时必须命中其一，exclude 命中则跳过
+bool passesFilters(const SearchOptions& options, const QString& rel, const QString& name)
+{
+    if(! options.include.trimmed().isEmpty()
+        && ! matchFilterList(options.include, rel, name))
+    {
+        return false;
+    }
+
+    if(! options.exclude.trimmed().isEmpty()
+        && matchFilterList(options.exclude, rel, name))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+///把用户输入编译成统一的正则：非正则模式先转义，全词模式补边界
+QRegularExpression buildSearchRegex(const QString& query, const SearchOptions& options,
+                                    bool* ok = nullptr)
+{
+    QString pattern = options.regex ? query : QRegularExpression::escape(query);
+    if(options.wholeWord)
+    {
+        pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
+    }
+
+    QRegularExpression::PatternOptions flags = QRegularExpression::NoPatternOption;
+    if(! options.caseSensitive)
+    {
+        flags |= QRegularExpression::CaseInsensitiveOption;
+    }
+
+    const QRegularExpression matcher(pattern, flags);
+    if(ok)
+    {
+        *ok = matcher.isValid();
+    }
+
+    return matcher;
+}
+
+///替换串支持 $1 / \1 两种分组引用写法；非正则模式按字面量处理
+QString expandReplacement(const QRegularExpressionMatch& match, const QString& replacement,
+                          bool regex)
+{
+    if(! regex)
+    {
+        return replacement;
+    }
+
+    QString out;
+    out.reserve(replacement.size());
+
+    for(int index = 0; index < replacement.size(); ++index)
+    {
+        const QChar ch = replacement.at(index);
+
+        if((ch == QLatin1Char('$') || ch == QLatin1Char('\\'))
+            && index + 1 < replacement.size() && replacement.at(index + 1).isDigit())
+        {
+            int group = replacement.at(index + 1).digitValue();
+            int next = index + 2;
+
+            ///支持两位分组号（$12 → \12）
+            if(next < replacement.size() && replacement.at(next).isDigit()
+                && group * 10 + replacement.at(next).digitValue() <= 99)
+            {
+                group = group * 10 + replacement.at(next).digitValue();
+                next += 1;
+            }
+
+            out += match.captured(group);
+            index = next - 1;
+            continue;
+        }
+
+        out += ch;
+    }
+
+    return out;
+}
+
 ///递归搜索：名称模式只比文件名，内容模式逐行匹配并记录行列
 void searchDir(const QDir& dir, const QString& relBase,
-               const QString& query, bool byContent,
+               const QString& query, const SearchOptions& options, bool byContent,
                int maxResults, QJsonArray& results)
 {
+    bool regexValid = false;
+    const QRegularExpression matcher = buildSearchRegex(query, options, &regexValid);
+    if(! regexValid)
+    {
+        return;
+    }
+
     const QFileInfoList infos = dir.entryInfoList(
         QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks,
         QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
@@ -62,13 +191,19 @@ void searchDir(const QDir& dir, const QString& relBase,
                 continue;
             }
 
-            searchDir(QDir(info.absoluteFilePath()), rel, query, byContent, maxResults, results);
+            searchDir(QDir(info.absoluteFilePath()), rel, query, options, byContent,
+                      maxResults, results);
+            continue;
+        }
+
+        if(! passesFilters(options, rel, name))
+        {
             continue;
         }
 
         if(! byContent)
         {
-            if(name.contains(query, Qt::CaseInsensitive))
+            if(matcher.match(name).hasMatch())
             {
                 QJsonObject item;
                 item.insert(QStringLiteral("relPath"), rel);
@@ -97,10 +232,17 @@ void searchDir(const QDir& dir, const QString& relBase,
         for(int index = 0; index < lines.size() && matched < kMaxMatchesPerFile; ++index)
         {
             const QString& line = lines.at(index);
-            int column = line.indexOf(query, 0, Qt::CaseInsensitive);
+            QRegularExpressionMatchIterator iterator = matcher.globalMatch(line);
 
-            while(column >= 0 && matched < kMaxMatchesPerFile && results.size() < maxResults)
+            while(iterator.hasNext() && matched < kMaxMatchesPerFile
+                  && results.size() < maxResults)
             {
+                const QRegularExpressionMatch match = iterator.next();
+                if(match.capturedLength() == 0)
+                {
+                    continue;
+                }
+
                 QString text = line;
                 if(text.size() > 240)
                 {
@@ -110,14 +252,81 @@ void searchDir(const QDir& dir, const QString& relBase,
                 QJsonObject item;
                 item.insert(QStringLiteral("relPath"), rel);
                 item.insert(QStringLiteral("line"), index + 1);
-                item.insert(QStringLiteral("column"), column + 1);
+                item.insert(QStringLiteral("column"), match.capturedStart() + 1);
+                item.insert(QStringLiteral("length"), match.capturedLength());
                 item.insert(QStringLiteral("text"), text.trimmed());
                 results.append(item);
 
                 ++matched;
-                column = line.indexOf(query, column + 1, Qt::CaseInsensitive);
             }
         }
+    }
+}
+
+///递归收集待替换的文件，过滤规则与搜索一致
+void collectFilesForReplace(const QDir& dir, const QString& relBase,
+                            const SearchOptions& options, QStringList& files)
+{
+    const QFileInfoList infos = dir.entryInfoList(
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+        QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
+
+    for(const QFileInfo& info : infos)
+    {
+        const QString name = info.fileName();
+        const QString rel = relBase.isEmpty() ? name : relBase + QLatin1Char('/') + name;
+
+        if(info.isDir())
+        {
+            if(! shouldSkipDir(name))
+            {
+                collectFilesForReplace(QDir(info.absoluteFilePath()), rel, options, files);
+            }
+            continue;
+        }
+
+        if(info.size() > kMaxSearchFileSize || ! passesFilters(options, rel, name))
+        {
+            continue;
+        }
+
+        files.append(info.absoluteFilePath());
+    }
+}
+
+///快速打开：递归收集文件相对路径，达到上限立即停止并标记截断
+void collectFileEntries(const QDir& dir, const QString& relBase, int maxCount,
+                        QJsonArray& files, bool& truncated)
+{
+    const QFileInfoList infos = dir.entryInfoList(
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+        QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
+
+    for(const QFileInfo& info : infos)
+    {
+        if(files.size() >= maxCount)
+        {
+            truncated = true;
+            return;
+        }
+
+        const QString name = info.fileName();
+        const QString rel = relBase.isEmpty() ? name : relBase + QLatin1Char('/') + name;
+
+        if(info.isDir())
+        {
+            if(! shouldSkipDir(name))
+            {
+                collectFileEntries(QDir(info.absoluteFilePath()), rel, maxCount,
+                                   files, truncated);
+            }
+            continue;
+        }
+
+        QJsonObject item;
+        item.insert(QStringLiteral("relPath"), rel);
+        item.insert(QStringLiteral("name"), name);
+        files.append(item);
     }
 }
 
@@ -184,29 +393,73 @@ QString normalizeRel(const QString& path)
     return rel;
 }
 
-///公共参数：忽略与编辑无关的大目录
+///公共参数
 void appendRipgrepCommonArgs(QStringList& args)
 {
     args << QStringLiteral("--no-config") << QStringLiteral("--no-messages");
+}
 
+///忽略与编辑无关的大目录（放在用户 glob 之后，保证排除优先级最高）
+void appendSkipDirArgs(QStringList& args)
+{
     for(const QString& dir : kSkipDirs)
     {
         args << QStringLiteral("-g") << QStringLiteral("!**/%1/**").arg(dir);
     }
 }
 
+///包含/排除通配符转成 ripgrep 的 -g 参数（用户可写多个，逗号/空格分隔）
+void appendFilterArgs(QStringList& args, const SearchOptions& options)
+{
+    const QStringList include = options.include.split(
+        QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
+    for(const QString& raw : include)
+    {
+        QString pattern = raw.trimmed();
+        pattern.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        if(! pattern.isEmpty())
+        {
+            args << QStringLiteral("-g") << pattern;
+        }
+    }
+
+    const QStringList exclude = options.exclude.split(
+        QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
+    for(const QString& raw : exclude)
+    {
+        QString pattern = raw.trimmed();
+        pattern.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        if(! pattern.isEmpty())
+        {
+            args << QStringLiteral("-g") << QStringLiteral("!%1").arg(pattern);
+        }
+    }
+}
+
 ///文件名搜索：rg --files 按 glob 过滤，输出工程内相对路径
 bool runRipgrepName(const QString& root, const QString& keyword,
-                    int maxResults, QJsonArray& results)
+                    const SearchOptions& options, int maxResults, QJsonArray& results)
 {
     QProcess process;
     process.setWorkingDirectory(root);
 
     QStringList args;
     appendRipgrepCommonArgs(args);
-    args << QStringLiteral("--files")
-         << QStringLiteral("--iglob")
-         << QStringLiteral("*%1*").arg(escapeGlob(keyword));
+    args << QStringLiteral("--files");
+
+    ///--files 只支持 glob，大小写通过 --glob / --iglob 控制
+    const QString glob = QStringLiteral("*%1*").arg(escapeGlob(keyword));
+    if(options.caseSensitive)
+    {
+        args << QStringLiteral("--glob") << glob;
+    }
+    else
+    {
+        args << QStringLiteral("--iglob") << glob;
+    }
+
+    appendFilterArgs(args, options);
+    appendSkipDirArgs(args);
 
     process.start(ripgrepPath(), args);
 
@@ -250,7 +503,8 @@ bool runRipgrepName(const QString& root, const QString& keyword,
 }
 
 ///内容搜索：rg --json 输出结构化命中，包含行号/列号
-bool runRipgrepContent(const QString& root, const QString& keyword, int maxResults,
+bool runRipgrepContent(const QString& root, const QString& keyword,
+                       const SearchOptions& options, int maxResults,
                        QJsonArray& results, bool& truncated)
 {
     QProcess process;
@@ -259,12 +513,27 @@ bool runRipgrepContent(const QString& root, const QString& keyword, int maxResul
     QStringList args;
     appendRipgrepCommonArgs(args);
     args << QStringLiteral("--json")
-         << QStringLiteral("--ignore-case")
-         << QStringLiteral("--fixed-strings")
-         << QStringLiteral("--max-count") << QString::number(kMaxMatchesPerFile)
-         << QStringLiteral("--max-filesize") << QStringLiteral("2M")
-         << QStringLiteral("--") << keyword
-         << QStringLiteral(".");
+         << (options.caseSensitive ? QStringLiteral("--case-sensitive")
+                                   : QStringLiteral("--ignore-case"));
+
+    if(options.wholeWord)
+    {
+        args << QStringLiteral("--word-regexp");
+    }
+
+    ///非正则模式按字面量匹配；正则模式由 ripgrep 直接解释
+    if(! options.regex)
+    {
+        args << QStringLiteral("--fixed-strings");
+    }
+
+    args << QStringLiteral("--max-count") << QString::number(kMaxMatchesPerFile)
+         << QStringLiteral("--max-filesize") << QStringLiteral("2M");
+
+    appendFilterArgs(args, options);
+    appendSkipDirArgs(args);
+
+    args << QStringLiteral("--") << keyword << QStringLiteral(".");
 
     process.start(ripgrepPath(), args);
 
@@ -316,21 +585,25 @@ bool runRipgrepContent(const QString& root, const QString& keyword, int maxResul
             text.chop(1);
         }
 
-        ///submatch.start 是 UTF-8 字节偏移，换算成字符列号
+        ///submatch.start/end 是 UTF-8 字节偏移，换算成字符列号与长度
         int column = 1;
+        int length = 0;
         const QJsonArray submatches = data.value(QStringLiteral("submatches")).toArray();
         if(! submatches.isEmpty())
         {
+            const QJsonObject submatch = submatches.first().toObject();
             const QByteArray utf8 = text.toUtf8();
-            const int start = submatches.first().toObject()
-                                  .value(QStringLiteral("start")).toInt();
+            const int start = submatch.value(QStringLiteral("start")).toInt();
+            const int end = submatch.value(QStringLiteral("end")).toInt();
             column = QString::fromUtf8(utf8.left(start)).size() + 1;
+            length = QString::fromUtf8(utf8.mid(start, end - start)).size();
         }
 
         QJsonObject item;
         item.insert(QStringLiteral("relPath"), rel);
         item.insert(QStringLiteral("line"), data.value(QStringLiteral("line_number")).toInt());
         item.insert(QStringLiteral("column"), column);
+        item.insert(QStringLiteral("length"), length);
         item.insert(QStringLiteral("text"), text.left(240).trimmed());
         results.append(item);
 
@@ -345,7 +618,8 @@ bool runRipgrepContent(const QString& root, const QString& keyword, int maxResul
 }
 
 ///优先走 ripgrep；返回 false 时调用方回退到内置递归实现
-bool searchWithRipgrep(const QString& root, const QString& keyword, bool byContent,
+bool searchWithRipgrep(const QString& root, const QString& keyword,
+                       const SearchOptions& options, bool byContent,
                        int maxResults, QJsonArray& results, bool& truncated)
 {
     if(ripgrepPath().isEmpty())
@@ -355,10 +629,16 @@ bool searchWithRipgrep(const QString& root, const QString& keyword, bool byConte
 
     if(byContent)
     {
-        return runRipgrepContent(root, keyword, maxResults, results, truncated);
+        return runRipgrepContent(root, keyword, options, maxResults, results, truncated);
     }
 
-    return runRipgrepName(root, keyword, maxResults, results);
+    ///文件名搜索靠 glob 过滤，无法表达正则/全词，交给内置实现
+    if(options.regex || options.wholeWord)
+    {
+        return false;
+    }
+
+    return runRipgrepName(root, keyword, options, maxResults, results);
 }
 }
 
@@ -557,6 +837,27 @@ QJsonObject ProjectService::listDir(const QString& relPath, QString& error)
     return result;
 }
 
+QJsonObject ProjectService::listFiles(int maxCount) const
+{
+    QJsonObject result;
+
+    if(m_root.isEmpty())
+    {
+        return result;
+    }
+
+    ///上限兜底：避免超大工程一次回传过多数据把事件通道堵住
+    const int limit = qBound(1, maxCount, 50000);
+    QJsonArray files;
+    bool truncated = false;
+
+    collectFileEntries(QDir(m_root), QString(), limit, files, truncated);
+
+    result.insert(QStringLiteral("files"), files);
+    result.insert(QStringLiteral("truncated"), truncated);
+    return result;
+}
+
 bool ProjectService::isValidName(const QString& name, QString& error)
 {
     if(name.isEmpty())
@@ -748,7 +1049,8 @@ bool ProjectService::trashEntry(const QString& relPath, QString& absPath, QStrin
 }
 
 QJsonObject ProjectService::search(const QString& query, const QString& mode,
-                                   int maxResults, QString& error)
+                                   const SearchOptions& options, int maxResults,
+                                   QString& error)
 {
     if(m_root.isEmpty())
     {
@@ -760,6 +1062,15 @@ QJsonObject ProjectService::search(const QString& query, const QString& mode,
     if(keyword.isEmpty())
     {
         error = QStringLiteral("搜索内容不能为空");
+        return QJsonObject();
+    }
+
+    ///先校验正则，避免 ripgrep 与内置实现给出不一致的错误信息
+    bool regexValid = false;
+    const QRegularExpression matcher = buildSearchRegex(keyword, options, &regexValid);
+    if(! regexValid)
+    {
+        error = QStringLiteral("正则表达式无效：%1").arg(matcher.errorString());
         return QJsonObject();
     }
 
@@ -778,13 +1089,15 @@ QJsonObject ProjectService::search(const QString& query, const QString& mode,
 
     const QString rgPath = ripgrepPath();
     const bool usedRipgrep = ! rgPath.isEmpty()
-        && searchWithRipgrep(m_root, keyword, byContent, maxResults, results, truncated);
+        && searchWithRipgrep(m_root, keyword, options, byContent, maxResults,
+                             results, truncated);
 
     if(! usedRipgrep)
     {
         results = QJsonArray();
         truncated = false;
-        searchDir(QDir(m_root), QString(), keyword, byContent, maxResults, results);
+        searchDir(QDir(m_root), QString(), keyword, options, byContent, maxResults, results);
+        truncated = results.size() >= maxResults;
     }
 
     ///输出到「输出」面板，便于确认本次搜索实际走了哪个后端
@@ -805,6 +1118,198 @@ QJsonObject ProjectService::search(const QString& query, const QString& mode,
                                                    : QStringLiteral("name"));
     reply.insert(QStringLiteral("results"), results);
     reply.insert(QStringLiteral("truncated"), truncated || results.size() >= maxResults);
+    reply.insert(QStringLiteral("elapsedMs"), static_cast<double>(timer.elapsed()));
+    return reply;
+}
+
+QJsonObject ProjectService::replace(const QString& query, const QString& replacement,
+                                    const SearchOptions& options, const QString& relPath,
+                                    int line, int column,
+                                    const QHash<QString, QString>& openFiles, QString& error)
+{
+    if(m_root.isEmpty())
+    {
+        error = QStringLiteral("尚未打开工程");
+        return QJsonObject();
+    }
+
+    const QString keyword = query.trimmed();
+    if(keyword.isEmpty())
+    {
+        error = QStringLiteral("搜索内容不能为空");
+        return QJsonObject();
+    }
+
+    bool regexValid = false;
+    const QRegularExpression matcher = buildSearchRegex(keyword, options, &regexValid);
+    if(! regexValid)
+    {
+        error = QStringLiteral("正则表达式无效：%1").arg(matcher.errorString());
+        return QJsonObject();
+    }
+
+    ///line > 0 表示只替换一处；relPath 为空表示整个工程
+    const bool single = line > 0;
+    const QString target = relPath.trimmed();
+
+    QStringList files;
+    if(! target.isEmpty())
+    {
+        QString absPath;
+        if(! toAbsolute(target, absPath) || ! QFileInfo(absPath).isFile())
+        {
+            error = QStringLiteral("文件不在工程内: %1").arg(target);
+            return QJsonObject();
+        }
+
+        files.append(absPath);
+    }
+    else
+    {
+        collectFilesForReplace(QDir(m_root), QString(), options, files);
+    }
+
+    int filesChanged = 0;
+    int replacements = 0;
+    QJsonArray changed;
+
+    for(const QString& absPath : files)
+    {
+        const QFileInfo info(absPath);
+        const QHash<QString, QString>::const_iterator openIt =
+            openFiles.constFind(QDir::fromNativeSeparators(info.absoluteFilePath()));
+        const bool deferred = (openIt != openFiles.constEnd());
+
+        if(! deferred && info.size() > kMaxSearchFileSize)
+        {
+            continue;
+        }
+
+        FileData data;
+        QString readError;
+        if(deferred)
+        {
+            ///已打开文档：以编辑器缓冲区内容为基准，替换结果不落盘
+            data.content = openIt.value();
+        }
+        else if(! FileService::read(absPath, &data, readError))
+        {
+            continue;
+        }
+
+        const QStringList lines = data.content.split(QLatin1Char('\n'));
+        QStringList updated = lines;
+        int fileCount = 0;
+
+        for(int index = 0; index < lines.size(); ++index)
+        {
+            const QString& source = lines.at(index);
+
+            ///单处替换：只处理指定行，并优先命中指定列
+            if(single)
+            {
+                if(index + 1 != line)
+                {
+                    continue;
+                }
+
+                QRegularExpressionMatchIterator iterator = matcher.globalMatch(source);
+                while(iterator.hasNext())
+                {
+                    const QRegularExpressionMatch match = iterator.next();
+                    if(match.capturedLength() == 0)
+                    {
+                        continue;
+                    }
+
+                    if(column > 0 && match.capturedStart() + 1 != column)
+                    {
+                        continue;
+                    }
+
+                    QString replaced = source;
+                    replaced.replace(match.capturedStart(), match.capturedLength(),
+                                     expandReplacement(match, replacement, options.regex));
+                    updated[index] = replaced;
+                    fileCount = 1;
+                    break;
+                }
+
+                break;
+            }
+
+            QRegularExpressionMatchIterator iterator = matcher.globalMatch(source);
+            QVector<QRegularExpressionMatch> matches;
+            while(iterator.hasNext())
+            {
+                const QRegularExpressionMatch match = iterator.next();
+                if(match.capturedLength() > 0)
+                {
+                    matches.append(match);
+                }
+            }
+
+            if(matches.isEmpty())
+            {
+                continue;
+            }
+
+            ///从右往左替换，避免前一次替换改变后续命中的偏移
+            QString replaced = source;
+            for(int pos = matches.size() - 1; pos >= 0; --pos)
+            {
+                const QRegularExpressionMatch& match = matches.at(pos);
+                replaced.replace(match.capturedStart(), match.capturedLength(),
+                                 expandReplacement(match, replacement, options.regex));
+                ++fileCount;
+            }
+
+            updated[index] = replaced;
+        }
+
+        if(fileCount == 0)
+        {
+            continue;
+        }
+
+        FileData out;
+        out.content = updated.join(QLatin1Char('\n'));
+        out.encoding = data.encoding;
+        out.eol = data.eol;
+
+        QJsonObject entry;
+        entry.insert(QStringLiteral("relPath"), toRelative(absPath));
+        entry.insert(QStringLiteral("replacements"), fileCount);
+
+        if(deferred)
+        {
+            ///已打开文档由前端更新缓冲区并标记未保存，这里只回传替换后的内容
+            entry.insert(QStringLiteral("path"),
+                         QDir::fromNativeSeparators(info.absoluteFilePath()));
+            entry.insert(QStringLiteral("content"), out.content);
+        }
+        else
+        {
+            FileData written;
+            QString writeError;
+            if(! FileService::write(absPath, &out, &written, writeError))
+            {
+                error = writeError;
+                return QJsonObject();
+            }
+
+            watchFile(absPath);
+        }
+
+        ++filesChanged;
+        replacements += fileCount;
+        changed.append(entry);
+    }
+
+    QJsonObject reply;
+    reply.insert(QStringLiteral("filesChanged"), filesChanged);
+    reply.insert(QStringLiteral("replacements"), replacements);
+    reply.insert(QStringLiteral("files"), changed);
     return reply;
 }
 

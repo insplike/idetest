@@ -94,6 +94,20 @@ namespace
         payload.insert(QStringLiteral("message"), QStringLiteral("不支持编辑二进制文件"));
         return payload;
     }
+
+    ///从 query 参数里解析搜索/替换的匹配选项
+    ProjectService::SearchOptions searchOptions(const QVariantMap& param)
+    {
+        ProjectService::SearchOptions options;
+
+        const QVariantMap map = param.value(QStringLiteral("options")).toMap();
+        options.caseSensitive = map.value(QStringLiteral("caseSensitive")).toBool();
+        options.wholeWord = map.value(QStringLiteral("wholeWord")).toBool();
+        options.regex = map.value(QStringLiteral("regex")).toBool();
+        options.include = map.value(QStringLiteral("include")).toString();
+        options.exclude = map.value(QStringLiteral("exclude")).toString();
+        return options;
+    }
 }
 
 EditorView::EditorView(QWidget* parent, const QString& initUrl, bool urlToFolder,
@@ -103,6 +117,7 @@ EditorView::EditorView(QWidget* parent, const QString& initUrl, bool urlToFolder
     ///未注册的方法会在消息路由层被直接丢弃，前后端都收不到回调
     registerOnqueryMethod(Proto::Method::AppReady);
     registerOnqueryMethod(Proto::Method::FileOpenDialog);
+    registerOnqueryMethod(Proto::Method::FileOpenPath);
     registerOnqueryMethod(Proto::Method::FileRead);
     registerOnqueryMethod(Proto::Method::FileReadImage);
     registerOnqueryMethod(Proto::Method::ProjectOpenDialog);
@@ -120,6 +135,8 @@ EditorView::EditorView(QWidget* parent, const QString& initUrl, bool urlToFolder
     registerOnqueryMethod(Proto::Method::FileReveal);
     registerOnqueryMethod(Proto::Method::ShellOpenUrl);
     registerOnqueryMethod(Proto::Method::ProjectSearch);
+    registerOnqueryMethod(Proto::Method::ProjectFiles);
+    registerOnqueryMethod(Proto::Method::ProjectReplace);
     registerOnqueryMethod(Proto::Method::WorkspaceSave);
     registerOnqueryMethod(Proto::Method::EditorDirty);
     registerOnqueryMethod(Proto::Method::EditorActivate);
@@ -453,6 +470,10 @@ void EditorView::queryExec(const QString& queryName,
     {
         handleOpenDialog(queryId, persistent);
     }
+    else if(queryName == Proto::Method::FileOpenPath)
+    {
+        handleOpenPath(queryId, persistent, param);
+    }
     else if(queryName == Proto::Method::FileRead)
     {
         handleFileRead(queryId, persistent, param);
@@ -520,6 +541,14 @@ void EditorView::queryExec(const QString& queryName,
     else if(queryName == Proto::Method::ProjectSearch)
     {
         handleProjectSearch(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::ProjectFiles)
+    {
+        handleProjectFiles(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::ProjectReplace)
+    {
+        handleProjectReplace(queryId, persistent, param);
     }
     else if(queryName == Proto::Method::WorkspaceSave)
     {
@@ -590,9 +619,18 @@ void EditorView::handleReady(qint64 queryId, bool persistent)
 
 void EditorView::handleOpenDialog(qint64 queryId, bool persistent)
 {
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+
+    ///优先回到上次选择文件的位置，失效时退回当前文档目录
+    QString startDir = settings.value(QStringLiteral("lastFileDirectory")).toString();
+    if(startDir.isEmpty() || ! QFileInfo(startDir).isDir())
+    {
+        startDir = m_path.isEmpty() ? QString() : QFileInfo(m_path).absolutePath();
+    }
+
     const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开文件"),
-        m_path.isEmpty() ? QString() : QFileInfo(m_path).absolutePath(),
+        this, QStringLiteral("打开文件"), startDir,
         QStringLiteral("所有文件 (*.*);;Lua 文件 (*.lua);;文本文件 (*.txt *.md *.json *.js *.ts *.py *.c *.h *.cpp *.hpp)"));
 
     if(path.isEmpty())
@@ -603,6 +641,29 @@ void EditorView::handleOpenDialog(qint64 queryId, bool persistent)
         return;
     }
 
+    settings.setValue(QStringLiteral("lastFileDirectory"), QFileInfo(path).absolutePath());
+
+    openAbsolutePath(queryId, persistent, path);
+}
+
+void EditorView::handleOpenPath(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    const QString path = param.value(QStringLiteral("path")).toString();
+    const QFileInfo info(path);
+
+    if(path.isEmpty() || ! info.isFile())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NOT_FOUND"),
+                  QStringLiteral("文件不存在：%1").arg(path));
+        return;
+    }
+
+    openAbsolutePath(queryId, persistent, info.absoluteFilePath());
+}
+
+///按绝对路径打开文件（文件对话框与最近文件共用），只更新编辑器状态、不修改工程范围
+void EditorView::openAbsolutePath(qint64 queryId, bool persistent, const QString& path)
+{
     ///图片不按文本读取，直接返回预览数据
     if(! imageMimeForPath(path).isEmpty())
     {
@@ -1114,12 +1175,97 @@ void EditorView::handleProjectSearch(qint64 queryId, bool persistent, const QVar
     const int maxResults = param.value(QStringLiteral("maxResults"), 400).toInt();
 
     QString error;
-    const QJsonObject result = m_project.search(query, mode, maxResults, error);
+    const QJsonObject result = m_project.search(query, mode, searchOptions(param), maxResults, error);
 
     if(result.isEmpty())
     {
         replyFail(queryId, persistent, QStringLiteral("E_SEARCH"), error);
         return;
+    }
+
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleProjectFiles(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const int maxCount = param.value(QStringLiteral("maxCount"), 20000).toInt();
+    replyOk(queryId, persistent, m_project.listFiles(maxCount));
+}
+
+void EditorView::handleProjectReplace(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const QString query = param.value(QStringLiteral("query")).toString();
+    const QString replacement = param.value(QStringLiteral("replacement")).toString();
+    const QString relPath = param.value(QStringLiteral("relPath")).toString();
+    const int line = param.value(QStringLiteral("line"), 0).toInt();
+    const int column = param.value(QStringLiteral("column"), 0).toInt();
+
+    ///前端已打开文档的快照：这些文件只回传替换结果，不写盘
+    QHash<QString, QString> openFiles;
+    const QVariantList openList = param.value(QStringLiteral("openFiles")).toList();
+    for(const QVariant& value : openList)
+    {
+        const QVariantMap file = value.toMap();
+        const QString path = file.value(QStringLiteral("path")).toString();
+        if(path.isEmpty())
+        {
+            continue;
+        }
+
+        openFiles.insert(QDir::fromNativeSeparators(path),
+                         file.value(QStringLiteral("content")).toString());
+    }
+
+    QString error;
+    const QJsonObject result = m_project.replace(query, replacement, searchOptions(param),
+                                                 relPath, line, column, openFiles, error);
+
+    if(result.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_REPLACE"), error);
+        return;
+    }
+
+    ///磁盘内容已变化，通知前端刷新已打开的标签；带 content 的是未落盘的内存修改，跳过
+    const QJsonArray changed = result.value(QStringLiteral("files")).toArray();
+    for(const QJsonValue& value : changed)
+    {
+        const QJsonObject entry = value.toObject();
+        if(entry.contains(QStringLiteral("content")))
+        {
+            continue;
+        }
+
+        const QString rel = entry.value(QStringLiteral("relPath")).toString();
+        QString absPath;
+        if(rel.isEmpty() || ! m_project.toAbsolute(rel, absPath))
+        {
+            continue;
+        }
+
+        const QFileInfo info(absPath);
+        QJsonObject payload;
+        payload.insert(QStringLiteral("path"), QDir::fromNativeSeparators(absPath));
+        payload.insert(QStringLiteral("mtime"),
+                       info.exists()
+                           ? QJsonValue(static_cast<double>(
+                                 info.lastModified().toMSecsSinceEpoch()))
+                           : QJsonValue(0));
+        pushEvent(Proto::Event::FileExternalChanged, payload);
     }
 
     replyOk(queryId, persistent, result);

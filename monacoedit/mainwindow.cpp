@@ -13,6 +13,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QSettings>
 #include <QStatusBar>
 
 #include <xhcefmanager.h>
@@ -216,17 +217,28 @@ void MainWindow::openRecentProject(const QString& root)
 
 void MainWindow::openFile()
 {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开文件"),
-        m_view->currentFilePath().isEmpty()
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("monacoedit"), QStringLiteral("monacoedit"));
+
+    ///优先回到上次选择文件的位置，失效时退回当前文档目录
+    QString startDir = settings.value(QStringLiteral("lastFileDirectory")).toString();
+    if(startDir.isEmpty() || ! QFileInfo(startDir).isDir())
+    {
+        startDir = m_view->currentFilePath().isEmpty()
             ? QString()
-            : QFileInfo(m_view->currentFilePath()).absolutePath(),
+            : QFileInfo(m_view->currentFilePath()).absolutePath();
+    }
+
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("打开文件"), startDir,
         QStringLiteral("所有文件 (*.*);;Lua 文件 (*.lua);;文本文件 (*.txt *.md *.json *.js *.ts *.py *.c *.h *.cpp *.hpp)"));
 
     if(path.isEmpty())
     {
         return;
     }
+
+    settings.setValue(QStringLiteral("lastFileDirectory"), QFileInfo(path).absolutePath());
 
     QString error;
     if(! m_view->loadFile(path, &error))

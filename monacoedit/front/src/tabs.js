@@ -1,5 +1,5 @@
 ///标签栏：只负责渲染与交互，文档状态全部由 editor.js 维护
-export function createTabBar(container, { onActivate, onClose, onCloseOthers, onCloseAll })
+export function createTabBar(container, { onActivate, onClose, onCloseOthers, onCloseAll, resolvePath })
 {
     container.classList.add('tab-bar');
 
@@ -18,11 +18,56 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
         }
 
         container.scrollLeft += delta;
+        hideTip();
         event.preventDefault();
     }, { passive: false });
 
     let activeId = '';
     let contextMenu = null;
+
+    ///悬浮路径提示：OSR 下原生 title 不弹出，且标签栏 overflow 会裁剪 ::after，
+    ///所以用挂在 body 上的 fixed 浮层显示完整路径
+    let tipEl = null;
+
+    function ensureTip()
+    {
+        if(! tipEl)
+        {
+            tipEl = document.createElement('div');
+            tipEl.className = 'tab-tooltip';
+            tipEl.hidden = true;
+            document.body.appendChild(tipEl);
+        }
+        return tipEl;
+    }
+
+    function showTip(target, text)
+    {
+        if(! text)
+        {
+            return;
+        }
+
+        const tip = ensureTip();
+        tip.textContent = text;
+        tip.hidden = false;
+
+        ///贴在标签下方；右侧越界时向左收，避免超出窗口
+        const rect = target.getBoundingClientRect();
+        const width = tip.offsetWidth;
+        const maxLeft = window.innerWidth - width - 4;
+        const left = rect.left > maxLeft ? Math.max(4, maxLeft) : rect.left;
+        tip.style.left = `${left}px`;
+        tip.style.top = `${rect.bottom + 6}px`;
+    }
+
+    function hideTip()
+    {
+        if(tipEl)
+        {
+            tipEl.hidden = true;
+        }
+    }
 
     function closeContextMenu()
     {
@@ -129,6 +174,7 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
     function render(items, active)
     {
         activeId = active;
+        hideTip();
         container.innerHTML = '';
         container.classList.toggle('is-empty', items.length === 0);
 
@@ -137,7 +183,8 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
             const tab = document.createElement('div');
             tab.className = 'tab';
             tab.dataset.id = item.id;
-            tab.title = item.path || item.name;
+            ///悬浮显示绝对路径（工程内文件由外部拼上工程根）
+            const tipText = item.path ? (resolvePath ? resolvePath(item.path) : item.path) : item.name;
             tab.classList.toggle('active', item.id === active);
 
             const dot = document.createElement('span');
@@ -162,8 +209,13 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
             });
             tab.appendChild(close);
 
+            ///悬浮显示完整路径；离开标签时收起
+            tab.addEventListener('mouseenter', () => showTip(tab, tipText));
+            tab.addEventListener('mouseleave', hideTip);
+
             tab.addEventListener('mousedown', (event) =>
             {
+                hideTip();
                 ///中键关闭，左键切换
                 if(event.button === 1)
                 {
@@ -182,6 +234,7 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
             {
                 event.preventDefault();
                 event.stopPropagation();
+                hideTip();
                 showContextMenu(event.clientX, event.clientY, item);
             });
 

@@ -29,6 +29,17 @@ export function createRunView(container, handlers)
         + '<span class="tree-title">运行和调试</span>'
         + '</div>'
         + '<div class="run-body">'
+        + '<div class="run-info">'
+        + '<div class="run-section-title">当前上下文</div>'
+        + '<div class="run-info-row">'
+        + '<span class="run-info-key">文件</span>'
+        + '<span class="run-info-value run-current-file"></span>'
+        + '</div>'
+        + '<div class="run-info-row">'
+        + '<span class="run-info-key">工作路径</span>'
+        + '<span class="run-info-value run-current-cwd"></span>'
+        + '</div>'
+        + '</div>'
         + '<div class="run-empty" hidden>未打开工程文件夹，打开后即可创建运行配置。</div>'
         + '<div class="run-missing" hidden>'
         + '<div class="run-hint"></div>'
@@ -42,7 +53,6 @@ export function createRunView(container, handlers)
         + '</div>'
         + '<div class="run-section-title">运行状态</div>'
         + '<div class="run-status">未在运行</div>'
-        + '<div class="run-entry" hidden></div>'
         + '<div class="run-error" hidden></div>'
         + '</div>'
         + '</div>';
@@ -56,7 +66,8 @@ export function createRunView(container, handlers)
     const startButton = container.querySelector('.run-start');
     const stopButton = container.querySelector('.run-stop');
     const statusEl = container.querySelector('.run-status');
-    const entryEl = container.querySelector('.run-entry');
+    const fileEl = container.querySelector('.run-current-file');
+    const cwdEl = container.querySelector('.run-current-cwd');
     const errorEl = container.querySelector('.run-error');
 
     let project = null;
@@ -65,7 +76,112 @@ export function createRunView(container, handlers)
     let selectedName = localStorage.getItem(STORAGE_KEY) || '';
     let running = false;
     let runInfo = null;
+    let currentFile = '';
     let loadToken = 0;
+
+    ///当前选中的配置；选中项失效时退回第一条
+    function selectedConfig()
+    {
+        return configs.find((config) => config.name === selectedName) || configs[0] || null;
+    }
+
+    ///按宿主 runservice 的规则替换 ${file} / ${fileDirname} / ${workspaceFolder} 等变量
+    function expandVariables(text, filePath, root)
+    {
+        if(! text)
+        {
+            return '';
+        }
+
+        const file = String(filePath || '').replace(/\\/g, '/');
+        const workspace = String(root || '').replace(/\\/g, '/').replace(/\/+$/, '');
+        const dirname = file.replace(/\/[^/]*$/, '');
+        const workspaceName = workspace.replace(/^.*\//, '');
+
+        return String(text)
+            .split('${file}').join(file)
+            .split('${fileDirname}').join(dirname)
+            .split('${workspaceFolder}').join(workspace)
+            .split('${workspaceFolderBasename}').join(workspaceName);
+    }
+
+    function joinPath(base, part)
+    {
+        const head = String(base || '').replace(/[\\/]+$/, '');
+        return `${head}/${String(part).replace(/^[\\/]+/, '')}`;
+    }
+
+    ///简化 . / .. 与重复分隔符，行为对齐 QDir::cleanPath
+    function cleanPath(path)
+    {
+        const parts = String(path).replace(/\\/g, '/').split('/');
+        const stack = [];
+
+        parts.forEach((part, index) =>
+        {
+            if(part === '' && index > 0)
+            {
+                return;
+            }
+
+            if(part === '.')
+            {
+                return;
+            }
+
+            if(part === '..' && stack.length > 0 && stack[stack.length - 1] !== '..')
+            {
+                stack.pop();
+                return;
+            }
+
+            stack.push(part);
+        });
+
+        return stack.join('/');
+    }
+
+    ///工作路径：运行中直接用宿主回传的 cwd；否则配置 cwd 优先，未配置时工程内文件用工程根、其它用脚本目录
+    function computeWorkingDirectory()
+    {
+        if(running && runInfo && runInfo.cwd)
+        {
+            return String(runInfo.cwd);
+        }
+
+        const root = project && project.root ? String(project.root) : '';
+        const config = selectedConfig();
+        let cwd = config ? expandVariables(config.cwd, currentFile, root) : '';
+
+        if(cwd)
+        {
+            if(! /^([a-zA-Z]:[\\/]|[\\/]{2}|\/)/.test(cwd))
+            {
+                cwd = joinPath(root || currentFile.replace(/\/[^/]*$/, ''), cwd);
+            }
+
+            return cleanPath(cwd);
+        }
+
+        if(! currentFile)
+        {
+            return root;
+        }
+
+        const dirname = currentFile.replace(/\\/g, '/').replace(/\/[^/]*$/, '');
+        if(root)
+        {
+            const cleanRoot = cleanPath(root);
+            const cleanFile = cleanPath(currentFile);
+            if(cleanFile === cleanRoot
+               || cleanFile.toLowerCase().startsWith(`${cleanRoot.toLowerCase()}/`))
+            {
+                return cleanRoot;
+            }
+        }
+
+        return dirname;
+    }
 
     ///根据当前状态刷新各区块显隐
     function render()
@@ -113,11 +229,12 @@ export function createRunView(container, handlers)
             statusEl.textContent = '未在运行';
         }
 
-        ///运行期间提示实际入口文件；悬停可看完整路径
-        const entry = running && runInfo ? (runInfo.entry || '') : '';
-        entryEl.hidden = ! entry;
-        entryEl.textContent = entry ? `入口文件：${entry}` : '';
-        entryEl.title = entry ? (runInfo.entryPath || entry) : '';
+        ///常驻显示当前文件与工作路径，不随运行状态清空
+        fileEl.textContent = currentFile || '未打开文件';
+        fileEl.title = currentFile || '';
+        const cwd = computeWorkingDirectory();
+        cwdEl.textContent = cwd || '—';
+        cwdEl.title = cwd || '';
 
         errorEl.hidden = ! errorEl.textContent;
     }
@@ -198,6 +315,8 @@ export function createRunView(container, handlers)
     {
         selectedName = selectEl.value;
         localStorage.setItem(STORAGE_KEY, selectedName);
+        ///不同配置的 cwd 可能不同，切换后立即刷新工作路径
+        render();
     });
 
     startButton.addEventListener('click', () => handlers.onRun());
@@ -220,6 +339,12 @@ export function createRunView(container, handlers)
         setProject,
         refresh,
         setRunning,
+        ///当前激活文件（绝对路径），切换标签时由 main 同步
+        setCurrentFile: (path) =>
+        {
+            currentFile = path ? String(path) : '';
+            render();
+        },
         isRunning: () => running,
         ///当前选中的配置名；没有配置时返回空串，由宿主取第一条
         getSelectedName: () => (configs.length > 0 ? selectedName : ''),

@@ -139,6 +139,29 @@ body {
     transform: none;
 }
 
+/* 标签悬浮路径提示：标签栏 overflow 会裁剪 ::after，改用挂 body 的浮层 */
+.tab-tooltip {
+    position: fixed;
+    z-index: 1000;
+    max-width: 70vw;
+    padding: 4px 8px;
+    color: #d4d4d4;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: #202020;
+    border: 1px solid #454545;
+    border-radius: 3px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+    pointer-events: none;
+}
+
+.tab-tooltip[hidden] {
+    display: none;
+}
+
 .sidebar-main {
     flex: 1;
     min-width: 0;
@@ -862,6 +885,112 @@ body.resizing {
     border-color: #1177bb;
 }
 
+/* 输入框 + 匹配开关 */
+.search-input-row {
+    display: flex;
+    gap: 4px;
+}
+
+.search-input-row .search-input {
+    flex: 1;
+    min-width: 0;
+}
+
+.search-tool {
+    flex: none;
+    width: 24px;
+    padding: 0;
+    font-size: 11px;
+    line-height: 22px;
+    color: #9d9d9d;
+    background: #3a3d41;
+    border: 1px solid #4a4d51;
+    border-radius: 3px;
+    cursor: pointer;
+}
+
+.search-tool:hover {
+    color: #ffffff;
+}
+
+.search-tool.active {
+    color: #ffffff;
+    background: #094771;
+    border-color: #1177bb;
+}
+
+/* 「包含/排除」「替换」这类文字开关 */
+.search-link {
+    flex: none;
+    padding: 2px 4px;
+    font-size: 11px;
+    color: #8a8a8a;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+}
+
+.search-link:hover,
+.search-link.active {
+    color: #4daafc;
+}
+
+.search-filters {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+.search-filters.hidden,
+.search-replace-row.hidden {
+    display: none;
+}
+
+.search-filter,
+.search-replace-input {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 4px 8px;
+    font-size: 11px;
+    color: #e8e8e8;
+    background: #1e1e1e;
+    border: 1px solid #4a4d51;
+    border-radius: 3px;
+    outline: none;
+}
+
+.search-filter:focus,
+.search-replace-input:focus {
+    border-color: #007acc;
+}
+
+.search-replace-row {
+    display: flex;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+.search-replace-input {
+    flex: 1;
+    min-width: 0;
+}
+
+.search-replace-all {
+    flex: none;
+    padding: 0 8px;
+    font-size: 11px;
+    color: #ffffff;
+    background: #0e639c;
+    border: 1px solid #1177bb;
+    border-radius: 3px;
+    cursor: pointer;
+}
+
+.search-replace-all:hover {
+    background: #1177bb;
+}
+
 .search-status {
     flex: none;
     padding: 6px 10px;
@@ -877,9 +1006,10 @@ body.resizing {
 }
 
 .search-result {
+    position: relative;
     display: block;
     width: 100%;
-    padding: 4px 10px;
+    padding: 4px 56px 4px 10px;
     text-align: left;
     color: #cccccc;
     background: transparent;
@@ -987,6 +1117,68 @@ body.resizing {
     padding-left: 46px;
 }
 
+/* 替换模式：分组头多了勾选框，子项内容同步右移，勾选框与文件级勾选框同列 */
+.search-result.selectable,
+.search-group-body .search-result.selectable {
+    padding-left: 63px;
+}
+
+/* 结果行内的单处替换按钮，悬停时出现 */
+.search-result-replace {
+    position: absolute;
+    top: 50%;
+    right: 8px;
+    transform: translateY(-50%);
+    padding: 1px 6px;
+    font-size: 10px;
+    color: #cccccc;
+    background: #3a3d41;
+    border: 1px solid #4a4d51;
+    border-radius: 3px;
+    cursor: pointer;
+    opacity: 0;
+}
+
+.search-result:hover .search-result-replace,
+.search-result:focus .search-result-replace {
+    opacity: 1;
+}
+
+.search-result-replace:hover {
+    color: #ffffff;
+    background: #094771;
+    border-color: #1177bb;
+}
+
+/* 替换模式下结果行前的勾选框：决定批量替换范围 */
+.search-select {
+    position: absolute;
+    top: 7px;
+    left: 8px;
+    margin: 0;
+    cursor: pointer;
+}
+
+/* 文件分组头的勾选框参与 flex 布局，不浮动 */
+.search-group-select {
+    position: static;
+    top: auto;
+    left: auto;
+    flex: none;
+}
+
+/* 子项勾选框缩进到结果文本前（文本起点 63 - 勾选框 13 - 间距 4），与文件级勾选框形成层级 */
+.search-group-body .search-select {
+    left: 46px;
+}
+
+/* 结果文本里的命中高亮 */
+.search-hit {
+    color: inherit;
+    background: rgba(234, 92, 0, 0.4);
+    border-radius: 2px;
+}
+
 /* 搜索跳转后编辑器内的命中高亮（Monaco 装饰器），半透明背景 */
 .search-match-mark {
     background: rgba(234, 92, 0, 0.35);
@@ -1066,15 +1258,43 @@ body.resizing {
     color: #8f8f8f;
 }
 
+/* 顶部常驻命令中心：菜单栏中央常驻只读输入框，点击后弹出面板把它盖住 */
+.command-center {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(480px, 46vw);
+}
+
+.command-input {
+    width: 100%;
+    box-sizing: border-box;
+    height: 22px;
+    padding: 0 10px;
+    border: 1px solid #3c3c3c;
+    border-radius: 4px;
+    background: #1f1f1f;
+    color: #cccccc;
+    font-size: 12px;
+    outline: none;
+    cursor: pointer;
+}
+
+.command-input:focus {
+    border-color: #0078d4;
+}
+
 /* 外层壳：顶部前端菜单栏 + 工作区 */
 .app-shell {
     position: absolute;
     inset: 0;
     display: grid;
-    grid-template-rows: 24px minmax(0, 1fr);
+    grid-template-rows: 30px minmax(0, 1fr);
 }
 
 .menu-bar {
+    position: relative;
     display: flex;
     align-items: stretch;
     background: #2d2d30;
@@ -1409,6 +1629,68 @@ body.resizing-v {
     color: #6f6f6f;
 }
 
+/* 输出查询：头部输入框、命中计数、上一个/下一个、片段高亮 */
+.output-search {
+    flex: none;
+    width: 150px;
+    height: 20px;
+    padding: 0 6px;
+    color: #cccccc;
+    font-size: 12px;
+    background: #3c3c3c;
+    border: 1px solid #454545;
+    border-radius: 3px;
+}
+
+.output-search::placeholder {
+    color: #7a7a7a;
+}
+
+.output-search:focus {
+    outline: 1px solid #007acc;
+}
+
+.output-search-count {
+    flex: none;
+    min-width: 26px;
+    color: #8a8a8a;
+    font-size: 11px;
+    text-align: right;
+}
+
+.output-search-count:empty {
+    display: none;
+}
+
+.output-hit {
+    color: inherit;
+    background: #613214;
+    border-radius: 2px;
+}
+
+/* 当前定位的命中：更醒目，方便一眼看到 */
+.output-hit.active {
+    color: #1e1e1e;
+    background: #f5c04a;
+}
+
+/* 上一个 / 下一个按钮：紧凑箭头，无匹配时变暗 */
+.output-nav {
+    min-width: 20px;
+    padding: 0 4px;
+    font-size: 12px;
+    line-height: 1;
+}
+
+.output-nav:disabled {
+    color: #5a5a5a;
+    cursor: default;
+}
+
+.output-nav:disabled:hover {
+    background: transparent;
+}
+
 .output-line.level-debug {
     color: #8f8f8f;
 }
@@ -1725,9 +2007,26 @@ body.resizing-v {
     word-break: break-all;
 }
 
-.run-entry {
+.run-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.run-info-row {
+    display: flex;
+    gap: 6px;
     font-size: 12px;
     color: #9d9d9d;
+}
+
+.run-info-key {
+    flex: none;
+    color: #8a8a8a;
+}
+
+.run-info-value {
+    min-width: 0;
     word-break: break-all;
 }
 
@@ -1740,7 +2039,6 @@ body.resizing-v {
 .run-empty[hidden],
 .run-missing[hidden],
 .run-configs[hidden],
-.run-entry[hidden],
 .run-error[hidden] {
     display: none;
 }

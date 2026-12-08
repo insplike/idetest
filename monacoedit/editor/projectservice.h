@@ -46,9 +46,30 @@ public:
     ///删除到回收站，成功时回传被删除项的绝对路径
     bool trashEntry(const QString& relPath, QString& absPath, QString& error);
 
+    ///搜索/替换的匹配选项
+    struct SearchOptions
+    {
+        bool caseSensitive = false; ///< 区分大小写
+        bool wholeWord = false;     ///< 全字匹配
+        bool regex = false;         ///< 正则表达式
+        QString include;            ///< 包含文件通配符，逗号/空格分隔，空表示不限
+        QString exclude;            ///< 排除文件通配符
+    };
+
     ///全局搜索：mode = name（文件名）| content（文件内容）
     QJsonObject search(const QString& query, const QString& mode,
-                       int maxResults, QString& error);
+                       const SearchOptions& options, int maxResults, QString& error);
+
+    ///快速打开：递归列出工程内全部文件（跳过 .git 等目录），超过 maxCount 截断
+    QJsonObject listFiles(int maxCount) const;
+
+    ///全局替换：relPath 为空时替换整个工程；line > 0 时只替换该行 column 处的一处命中
+    ///openFiles 是前端已打开文档的“绝对路径 -> 当前内容”快照：这些文件只回传替换结果、
+    ///不写盘，由前端写回编辑器缓冲区并保持未保存状态
+    QJsonObject replace(const QString& query, const QString& replacement,
+                        const SearchOptions& options, const QString& relPath,
+                        int line, int column, const QHash<QString, QString>& openFiles,
+                        QString& error);
 
     ///读取工作区状态（工程根下 .monacoedit.json）；不存在返回空对象
     QJsonObject loadWorkspace() const;

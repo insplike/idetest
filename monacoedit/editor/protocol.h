@@ -13,6 +13,8 @@ namespace Proto
     {
         inline const QString AppReady        = QStringLiteral("app.ready");
         inline const QString FileOpenDialog  = QStringLiteral("file.openDialog");
+        ///按绝对路径打开任意文件（最近文件使用，不受工程范围限制）
+        inline const QString FileOpenPath    = QStringLiteral("file.openPath");
         ///按工程内相对路径读取文件（M0 文件树使用）
         inline const QString FileRead        = QStringLiteral("file.read");
         ///按工程内相对路径读取图片（base64，供只读预览）
@@ -45,6 +47,10 @@ namespace Proto
         inline const QString ShellOpenUrl    = QStringLiteral("shell.openUrl");
         ///全局搜索：mode = name | content
         inline const QString ProjectSearch   = QStringLiteral("project.search");
+        ///快速打开：一次返回工程内全部文件的相对路径（前端本地过滤）
+        inline const QString ProjectFiles    = QStringLiteral("project.files");
+        ///全局替换：relPath 为空时替换整个工程，line > 0 时只替换该行指定列
+        inline const QString ProjectReplace  = QStringLiteral("project.replace");
         ///保存工作区状态（.monacoedit.json）
         inline const QString WorkspaceSave   = QStringLiteral("workspace.save");
         inline const QString EditorDirty     = QStringLiteral("editor.dirty");

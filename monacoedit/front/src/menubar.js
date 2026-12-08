@@ -217,6 +217,7 @@ export function createMenuBar(container, handlers)
             { label: '打开文件夹…', shortcut: 'Ctrl+K Ctrl+O', run: () => handlers.onOpenFolder() },
             { separator: true },
             { label: '最近工程', submenu: loadRecentItems },
+            { label: '最近文件', submenu: loadRecentFileItems },
             {
                 label: '关闭目录',
                 disabled: ! (typeof handlers.isProjectOpen === 'function' && handlers.isProjectOpen()),
@@ -285,6 +286,31 @@ export function createMenuBar(container, handlers)
             {
                 request('project.recentClear').catch((error) => console.error('清除记录失败', error));
             },
+        });
+
+        return items;
+    }
+
+    ///最近文件：前端 localStorage 记录（绝对路径，工程内外都保留）
+    function loadRecentFileItems()
+    {
+        const entries = typeof handlers.getRecentFileItems === 'function' ? handlers.getRecentFileItems() : [];
+
+        if(entries.length === 0)
+        {
+            return [{ label: '(无记录)', disabled: true }];
+        }
+
+        const items = entries.map((entry) => ({
+            label: entry.path,
+            title: entry.path,
+            run: () => handlers.onOpenRecentFile(entry.path),
+        }));
+
+        items.push({ separator: true });
+        items.push({
+            label: '清除最近文件',
+            run: () => handlers.onClearRecentFiles(),
         });
 
         return items;

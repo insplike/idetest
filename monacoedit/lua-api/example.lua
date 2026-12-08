@@ -4,21 +4,21 @@
 ---@class HttpClient
 ---@field timeout number 超时时间（毫秒）
 ---@field baseUrl string 请求前缀
-local HttpClient = {}
+local xhqlua = {}
 
 ---发起 GET 请求
 ---@param url string 请求地址
 ---@param headers table 请求头，可为 nil
 ---@return string body 响应正文
 ---@return number status HTTP 状态码
-function HttpClient:get(url, headers)
+function xhqlua:get(url, headers)
 end
 
 ---发起 POST 请求
 ---@param url string 请求地址
 ---@param body string 请求正文
 ---@return string response 响应正文
-function HttpClient:post(url, body)
+function xhqlua:post(url, body)
 end
 
 ---输出日志到宿主输出面板
@@ -28,4 +28,7 @@ end
 function printLog(message, level)
 end
 
-return HttpClient
+
+
+
+return xhqlua

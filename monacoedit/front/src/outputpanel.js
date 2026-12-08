@@ -19,12 +19,24 @@ export function createOutputPanel(root)
     let settings = loadSettings();
     let activeChannel = settings.channel === 'run' ? 'run' : 'output';
 
+    ///查询关键词：小写保存，做不区分大小写的包含匹配（不持久化）
+    ///查询只高亮、不过滤，保留全部输出，可上一个/下一个跳转
+    let searchQuery = '';
+    let searchTimer = 0;
+    ///当前通道的命中片段（mark）与当前定位下标
+    let matchEls = [];
+    let matchIndex = -1;
+
     root.innerHTML = ''
         + '<div class="output-resizer"></div>'
         + '<div class="output-header">'
         + '  <button class="output-channel" data-channel="output" type="button">输出</button>'
         + '  <button class="output-channel" data-channel="run" type="button">运行</button>'
         + '  <span class="output-spacer"></span>'
+        + '  <input class="output-search" type="text" placeholder="输出查询" spellcheck="false" />'
+        + '  <button class="output-btn output-nav" data-action="prev" title="上一个匹配 (Shift+Enter)">&uarr;</button>'
+        + '  <button class="output-btn output-nav" data-action="next" title="下一个匹配 (Enter)">&darr;</button>'
+        + '  <span class="output-search-count" title="当前 / 匹配总数"></span>'
         + '  <button class="output-btn" data-action="clear" title="清空当前通道">清空</button>'
         + '  <button class="output-btn" data-action="settings" title="输出设置">设置</button>'
         + '  <button class="output-btn" data-action="close" title="关闭面板">&times;</button>'
@@ -61,6 +73,10 @@ export function createOutputPanel(root)
     const channelButtons = Array.from(root.querySelectorAll('.output-channel'));
     const settingsEl = root.querySelector('.output-settings');
     const resizerEl = root.querySelector('.output-resizer');
+    const searchInput = root.querySelector('.output-search');
+    const searchCountEl = root.querySelector('.output-search-count');
+    const prevBtn = root.querySelector('.output-nav[data-action="prev"]');
+    const nextBtn = root.querySelector('.output-nav[data-action="next"]');
 
     function applySettings()
     {
@@ -133,6 +149,83 @@ export function createOutputPanel(root)
         return (LEVEL_RANK[level] ?? 1) >= LEVEL_RANK[settings.level];
     }
 
+    ///收集当前通道里的命中片段（按 DOM 顺序），用于计数与上一个/下一个跳转
+    ///reset 为真时定位到首个命中；否则尽量保留当前下标
+    function refreshMatches(reset)
+    {
+        const el = channels[activeChannel].el;
+        matchEls = searchQuery ? Array.from(el.querySelectorAll('mark.output-hit')) : [];
+
+        if(reset || matchIndex >= matchEls.length)
+        {
+            matchIndex = matchEls.length ? 0 : -1;
+        }
+
+        updateMatchState();
+
+        if(reset && matchIndex >= 0)
+        {
+            focusMatch(false);
+        }
+    }
+
+    ///刷新计数文案与上一个/下一个按钮可用状态，并标记当前命中
+    function updateMatchState()
+    {
+        for(let i = 0; i < matchEls.length; i++)
+        {
+            matchEls[i].classList.toggle('active', i === matchIndex);
+        }
+
+        if(! searchQuery)
+        {
+            searchCountEl.textContent = '';
+        }
+        else if(matchEls.length === 0)
+        {
+            searchCountEl.textContent = '0/0';
+        }
+        else
+        {
+            searchCountEl.textContent = `${matchIndex + 1}/${matchEls.length}`;
+        }
+
+        const disabled = matchEls.length === 0;
+        if(prevBtn)
+        {
+            prevBtn.disabled = disabled;
+        }
+        if(nextBtn)
+        {
+            nextBtn.disabled = disabled;
+        }
+    }
+
+    ///把当前命中滚动到面板可视区中间
+    function focusMatch(smooth)
+    {
+        const mark = matchEls[matchIndex];
+        if(! mark)
+        {
+            return;
+        }
+
+        mark.scrollIntoView({ block: 'center', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
+    }
+
+    ///上一个/下一个：越界时环绕
+    function stepMatch(delta)
+    {
+        if(matchEls.length === 0)
+        {
+            return;
+        }
+
+        matchIndex = (matchIndex + delta + matchEls.length) % matchEls.length;
+        updateMatchState();
+        focusMatch(true);
+    }
+
     function renderLine(name, data, atBottom)
     {
         const el = channels[name].el;
@@ -148,7 +241,41 @@ export function createOutputPanel(root)
         }
 
         const text = document.createElement('span');
-        text.textContent = data.text || '';
+
+        ///有检索词时把命中片段包成 mark，便于快速定位
+        if(searchQuery)
+        {
+            const source = data.text || '';
+            const lower = source.toLowerCase();
+            let from = 0;
+            let index = lower.indexOf(searchQuery);
+
+            while(index !== -1)
+            {
+                if(index > from)
+                {
+                    text.appendChild(document.createTextNode(source.slice(from, index)));
+                }
+
+                const hit = document.createElement('mark');
+                hit.className = 'output-hit';
+                hit.textContent = source.slice(index, index + searchQuery.length);
+                text.appendChild(hit);
+
+                from = index + searchQuery.length;
+                index = lower.indexOf(searchQuery, from);
+            }
+
+            if(from < source.length)
+            {
+                text.appendChild(document.createTextNode(source.slice(from)));
+            }
+        }
+        else
+        {
+            text.textContent = data.text || '';
+        }
+
         line.appendChild(text);
 
         el.appendChild(line);
@@ -191,9 +318,15 @@ export function createOutputPanel(root)
         }
 
         renderLine(name, data, atBottom);
+
+        ///流式新增输出时若有关键词，同步刷新命中集合（保留当前定位）
+        if(searchQuery)
+        {
+            refreshMatches(false);
+        }
     }
 
-    ///按当前过滤设置重绘指定通道（不传则两个通道都重绘）
+    ///按当前级别过滤重绘指定通道（不传则两个通道都重绘），查询只高亮不过滤
     function rerender(name)
     {
         const names = name ? [name] : Object.keys(channels);
@@ -222,7 +355,13 @@ export function createOutputPanel(root)
         settings.channel = activeChannel;
         saveSettings();
         syncChannelButtons();
-        channels[activeChannel].el.scrollTop = channels[activeChannel].el.scrollHeight;
+        refreshMatches(true);
+
+        ///有查询时停在首个命中，否则回到底部跟随最新输出
+        if(! searchQuery)
+        {
+            channels[activeChannel].el.scrollTop = channels[activeChannel].el.scrollHeight;
+        }
     }
 
     ///展开面板并切到指定通道（运行开始时用）
@@ -273,6 +412,7 @@ export function createOutputPanel(root)
         const target = channels[name] || channels[activeChannel];
         target.records.length = 0;
         target.el.innerHTML = '';
+        refreshMatches(true);
     }
 
     function toggle(force, channel)
@@ -308,6 +448,14 @@ export function createOutputPanel(root)
         {
             clear();
         }
+        else if(action === 'prev')
+        {
+            stepMatch(-1);
+        }
+        else if(action === 'next')
+        {
+            stepMatch(1);
+        }
         else if(action === 'settings')
         {
             settingsEl.hidden = ! settingsEl.hidden;
@@ -316,6 +464,44 @@ export function createOutputPanel(root)
         {
             toggle(true);
         }
+    });
+
+    ///查询输入：短延迟合并连续按键，避免逐键重绘大量历史记录
+    searchInput.addEventListener('input', () =>
+    {
+        window.clearTimeout(searchTimer);
+        searchTimer = window.setTimeout(() =>
+        {
+            searchQuery = searchInput.value.trim().toLowerCase();
+            rerender();
+            ///重绘后命中集合已变，定位到首个命中
+            refreshMatches(true);
+        }, 120);
+    });
+
+    ///回车下一个、Shift+回车上一个、Esc 清空并退出查询
+    searchInput.addEventListener('keydown', (event) =>
+    {
+        if(event.key === 'Enter')
+        {
+            event.preventDefault();
+            event.stopPropagation();
+            stepMatch(event.shiftKey ? -1 : 1);
+            return;
+        }
+
+        if(event.key !== 'Escape')
+        {
+            return;
+        }
+
+        event.stopPropagation();
+        window.clearTimeout(searchTimer);
+        searchInput.value = '';
+        searchQuery = '';
+        rerender();
+        refreshMatches(true);
+        searchInput.blur();
     });
 
     ///复选框：自动换行 / 时间戳；下拉：字号 / 级别
@@ -338,6 +524,7 @@ export function createOutputPanel(root)
             if(key === 'level')
             {
                 rerender();
+                refreshMatches(false);
             }
             return;
         }
@@ -355,6 +542,7 @@ export function createOutputPanel(root)
         if(key === 'timestamp')
         {
             rerender();
+            refreshMatches(false);
         }
     });
 
@@ -398,6 +586,9 @@ export function createOutputPanel(root)
     });
 
     applySettings();
+
+    ///初始无查询时把上一个/下一个置为不可用
+    updateMatchState();
 
     return {
         append,

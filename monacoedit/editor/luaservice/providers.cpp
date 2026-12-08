@@ -238,12 +238,55 @@ QVector<Decl> completionMembers(const Document& document, const ProjectIndex& in
         result.append(decl);
     };
 
+    ///按类型名补成员：局部变量由构造函数推断出类型后，提示该类型的字段与方法
+    auto addTypeMembers = [&](const QString& typeName)
+    {
+        if(typeName.isEmpty() || typeName == QLatin1String("table")
+            || typeName == QLatin1String("function") || typeName == QLatin1String("string")
+            || typeName == QLatin1String("number") || typeName == QLatin1String("boolean")
+            || typeName == QLatin1String("nil"))
+        {
+            return;
+        }
+
+        for(const Decl& decl : document.model.decls)
+        {
+            if(decl.owner == typeName)
+            {
+                add(decl);
+            }
+        }
+
+        for(const Decl& decl : index.membersOf(typeName))
+        {
+            add(decl);
+        }
+
+        ClassDef cls;
+        if(findClass(document, index, typeName, &cls))
+        {
+            for(const Decl& field : cls.fields)
+            {
+                add(field);
+            }
+        }
+    };
+
     Decl resolved;
     if(resolveChain(document, index, position, base, &resolved))
     {
         for(const Decl& member : resolved.members)
         {
             add(member);
+        }
+
+        addTypeMembers(resolved.typeName);
+
+        ///类型可能是带点号的完整路径（如 xhqlua.XHLabel），按末段再找一次类定义
+        const int dot = resolved.typeName.lastIndexOf(QLatin1Char('.'));
+        if(dot >= 0)
+        {
+            addTypeMembers(resolved.typeName.mid(dot + 1));
         }
     }
 

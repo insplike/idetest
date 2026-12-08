@@ -56,6 +56,11 @@ if exist "%ROOT%lua-api" (
     xcopy /E /I /Y /D "%ROOT%lua-api" "%OUT%\lua-api" >nul || goto :fail
 )
 
+rem 4.7) built-in Lua tool scripts, e.g. script/internal/apiexport.lua
+if exist "%ROOT%script" (
+    xcopy /E /I /Y /D "%ROOT%script" "%OUT%\script" >nul || goto :fail
+)
+
 rem 5) Qt runtime
 set "WDQ="
 if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" set "WDQ=%QTDIR%\bin\windeployqt.exe"
