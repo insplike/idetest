@@ -42,7 +42,8 @@ function kindClass(kind)
 
 export function createSymbolPanel(container, options)
 {
-    const editor = options.editor;
+    ///符号面板跟随活动编辑组，取编辑器时实时查询
+    const getEditor = options.getEditor || (() => null);
 
     const header = document.createElement('div');
     header.className = 'symbol-panel-header';
@@ -120,6 +121,12 @@ export function createSymbolPanel(container, options)
             const line = (Number(start.line) || 0) + 1;
             const column = (Number(start.character) || 0) + 1;
 
+            const editor = getEditor();
+            if(! editor)
+            {
+                return;
+            }
+
             editor.setPosition({ lineNumber: line, column });
             editor.revealLineInCenter(line);
             editor.focus();
@@ -180,7 +187,8 @@ export function createSymbolPanel(container, options)
             return;
         }
 
-        const model = editor.getModel();
+        const editor = getEditor();
+        const model = editor ? editor.getModel() : null;
         const id = ++requestId;
 
         if(! model || model.getLanguageId() !== 'lua')
@@ -232,8 +240,15 @@ export function createSymbolPanel(container, options)
         }
     }
 
-    editor.onDidChangeModel(() => refresh());
-    editor.onDidChangeModelContent(() => scheduleRefresh());
+    if(options.onDidChangeModel)
+    {
+        options.onDidChangeModel(() => refresh());
+    }
+
+    if(options.onDidChangeContent)
+    {
+        options.onDidChangeContent(() => scheduleRefresh());
+    }
 
     ///默认常驻，用户关掉后记住选择
     setVisible(localStorage.getItem(STORAGE_KEY) !== '0', false);

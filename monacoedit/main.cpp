@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QDebug>
 #include <QDir>
+#include <QIcon>
 #include <QMessageBox>
 
 int main(int argc, char* argv[])
@@ -25,6 +26,8 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("monacoedit"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    ///窗口/任务栏图标，图标文件编译进资源（resources.qrc）
+    app.setWindowIcon(QIcon(QStringLiteral(":/icon.ico")));
 
     ///资源映射使用的目录是相对路径，先固定工作目录到 exe 所在目录
     QDir::setCurrent(QCoreApplication::applicationDirPath());

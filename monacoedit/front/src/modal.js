@@ -1,5 +1,5 @@
 ///轻量模态框：CEF 下 window.prompt/confirm 可能被拦截，统一用 DOM 实现
-function openModal({ title, message, input })
+function openModal({ title, message, input, details })
 {
     return new Promise((resolve) =>
     {
@@ -33,6 +33,33 @@ function openModal({ title, message, input })
             panel.appendChild(inputElement);
         }
 
+        ///多行“标签 - 值”信息（关于对话框）
+        if(Array.isArray(details) && details.length > 0)
+        {
+            const list = document.createElement('div');
+            list.className = 'modal-details';
+
+            details.forEach((row) =>
+            {
+                const line = document.createElement('div');
+                line.className = 'modal-detail-row';
+
+                const label = document.createElement('span');
+                label.className = 'modal-detail-label';
+                label.textContent = row.label || '';
+
+                const value = document.createElement('span');
+                value.className = 'modal-detail-value';
+                value.textContent = row.value || '';
+
+                line.appendChild(label);
+                line.appendChild(value);
+                list.appendChild(line);
+            });
+
+            panel.appendChild(list);
+        }
+
         const actions = document.createElement('div');
         actions.className = 'modal-actions';
         panel.appendChild(actions);
@@ -41,6 +68,8 @@ function openModal({ title, message, input })
         cancel.className = 'modal-cancel';
         cancel.type = 'button';
         cancel.textContent = '取消';
+        ///纯信息展示没有“取消”语义
+        cancel.style.display = details ? 'none' : '';
         actions.appendChild(cancel);
 
         const ok = document.createElement('button');
@@ -107,4 +136,10 @@ export function confirmAction({ title = '确认', message = '' })
 export function alertMessage({ title = '提示', message = '' })
 {
     return openModal({ title, message });
+}
+
+///信息框：以“标签 - 值”多行形式展示（关于对话框使用）
+export function alertDetails({ title = '关于', details = [] })
+{
+    return openModal({ title, details });
 }

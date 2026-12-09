@@ -12,6 +12,8 @@ namespace Proto
     namespace Method
     {
         inline const QString AppReady        = QStringLiteral("app.ready");
+        ///应用与依赖库版本（关于对话框使用）
+        inline const QString AppInfo         = QStringLiteral("app.info");
         inline const QString FileOpenDialog  = QStringLiteral("file.openDialog");
         ///按绝对路径打开任意文件（最近文件使用，不受工程范围限制）
         inline const QString FileOpenPath    = QStringLiteral("file.openPath");

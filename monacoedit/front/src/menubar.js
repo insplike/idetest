@@ -1,16 +1,18 @@
-///前端菜单栏：文件（含最近工程）/ 视图
+///前端菜单栏：文件（含最近目录）/ 视图
 ///原生菜单栏已在宿主侧隐藏，这里自绘下拉，动作通过 host 请求转给 C++
 import { request } from './host.js';
 
 ///创建顶部菜单栏
 ///handlers: { onOpenFile, onOpenFolder, onSave, onSaveAs, onToggleConsole, onToggleMarkdown,
-///            onToggleSymbols, isSymbolsVisible, onRun, onStop, isRunning }
+///            onToggleSymbols, isSymbolsVisible, onSplitEditor, onUnsplit, isSplit,
+///            onRun, onStop, isRunning, onAbout }
 export function createMenuBar(container, handlers)
 {
     const menus = [
         { label: '文件', build: buildFileMenu },
         { label: '运行', build: buildRunMenu },
         { label: '视图', build: buildViewMenu },
+        { label: '帮助', build: buildHelpMenu },
     ];
 
     let popup = null;
@@ -216,7 +218,7 @@ export function createMenuBar(container, handlers)
             { label: '打开文件…', shortcut: 'Ctrl+O', run: () => handlers.onOpenFile() },
             { label: '打开文件夹…', shortcut: 'Ctrl+K Ctrl+O', run: () => handlers.onOpenFolder() },
             { separator: true },
-            { label: '最近工程', submenu: loadRecentItems },
+            { label: '最近目录', submenu: loadRecentItems },
             { label: '最近文件', submenu: loadRecentFileItems },
             {
                 label: '关闭目录',
@@ -247,9 +249,13 @@ export function createMenuBar(container, handlers)
     {
         const symbolsVisible = typeof handlers.isSymbolsVisible === 'function'
             && handlers.isSymbolsVisible();
+        const split = typeof handlers.isSplit === 'function' && handlers.isSplit();
 
         return [
             { label: symbolsVisible ? '✓ 符号列表' : '符号列表', run: () => handlers.onToggleSymbols() },
+            { separator: true },
+            { label: '拆分编辑器', shortcut: 'Ctrl+\\', run: () => handlers.onSplitEditor() },
+            { label: '取消拆分', disabled: ! split, run: () => handlers.onUnsplit() },
             { separator: true },
             { label: 'Markdown 预览', run: () => handlers.onToggleMarkdown() },
             { separator: true },
@@ -257,7 +263,14 @@ export function createMenuBar(container, handlers)
         ];
     }
 
-    ///最近工程条目由宿主读取 ini 后返回
+    function buildHelpMenu()
+    {
+        return [
+            { label: '关于 monacoedit', run: () => handlers.onAbout() },
+        ];
+    }
+
+    ///最近目录条目由宿主读取 ini 后返回
     async function loadRecentItems()
     {
         const result = await request('project.recentList');
@@ -275,7 +288,7 @@ export function createMenuBar(container, handlers)
             run: () =>
             {
                 request('project.recentOpen', { path: entry.path })
-                    .catch((error) => console.error('打开最近工程失败', error));
+                    .catch((error) => console.error('打开最近目录失败', error));
             },
         }));
 

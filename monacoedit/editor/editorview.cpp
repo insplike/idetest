@@ -15,6 +15,15 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QSettings>
+#include <QSysInfo>
+#include <QCoreApplication>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 
 namespace
@@ -29,6 +38,85 @@ namespace
 
     ///图片预览上限：超过后不加载，避免 base64 撑爆前端内存
     const qint64 kMaxImageSize = 32LL * 1024 * 1024;
+
+#ifdef Q_OS_WIN
+    ///读取 PE 版本资源里的 FileVersion
+    ///libcef.dll 形如 101.0.18+g367b4a0+chromium-101.0.4951.67
+    QString fileVersionString(const QString& path)
+    {
+        const QString nativePath = QDir::toNativeSeparators(path);
+        DWORD handle = 0;
+        const DWORD size =
+            GetFileVersionInfoSizeW(reinterpret_cast<LPCWSTR>(nativePath.utf16()), &handle);
+        if(size == 0)
+        {
+            return QString();
+        }
+
+        QByteArray buffer(static_cast<int>(size), '\0');
+        if(! GetFileVersionInfoW(reinterpret_cast<LPCWSTR>(nativePath.utf16()), 0, size,
+                                 buffer.data()))
+        {
+            return QString();
+        }
+
+        ///版本资源按语言/代码页分组，取第一组查询 FileVersion
+        struct Translation
+        {
+            WORD language;
+            WORD codepage;
+        };
+
+        Translation* translation = nullptr;
+        UINT translationSize = 0;
+        if(! VerQueryValueW(buffer.data(), L"\\VarFileInfo\\Translation",
+                            reinterpret_cast<LPVOID*>(&translation), &translationSize)
+           || translationSize < sizeof(Translation))
+        {
+            return QString();
+        }
+
+        const QString query = QStringLiteral("\\StringFileInfo\\%1%2\\FileVersion")
+            .arg(translation->language, 4, 16, QLatin1Char('0'))
+            .arg(translation->codepage, 4, 16, QLatin1Char('0'));
+
+        wchar_t* value = nullptr;
+        UINT valueSize = 0;
+        if(! VerQueryValueW(buffer.data(), reinterpret_cast<LPCWSTR>(query.utf16()),
+                            reinterpret_cast<LPVOID*>(&value), &valueSize)
+           || valueSize == 0)
+        {
+            return QString();
+        }
+
+        return QString::fromWCharArray(value);
+    }
+#endif
+
+    ///libcef.dll 的完整版本串（取不到返回空）
+    QString cefVersionRaw()
+    {
+#ifdef Q_OS_WIN
+        return fileVersionString(
+            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("libcef.dll")));
+#else
+        return QString();
+#endif
+    }
+
+    ///CEF 框架版本：完整版本串中第一个 "+" 之前的部分（如 101.0.18）
+    QString cefVersion()
+    {
+        return cefVersionRaw().section(QLatin1Char('+'), 0, 0);
+    }
+
+    ///Chromium 内核版本：完整版本串中 chromium- 之后的部分
+    QString chromiumVersion()
+    {
+        const QString raw = cefVersionRaw();
+        const int index = raw.indexOf(QStringLiteral("chromium-"));
+        return index < 0 ? QString() : raw.mid(index + 9);
+    }
 
     ///图片扩展名 → MIME；不支持的格式返回空
     QString imageMimeForPath(const QString& path)
@@ -116,6 +204,7 @@ EditorView::EditorView(QWidget* parent, const QString& initUrl, bool urlToFolder
 {
     ///未注册的方法会在消息路由层被直接丢弃，前后端都收不到回调
     registerOnqueryMethod(Proto::Method::AppReady);
+    registerOnqueryMethod(Proto::Method::AppInfo);
     registerOnqueryMethod(Proto::Method::FileOpenDialog);
     registerOnqueryMethod(Proto::Method::FileOpenPath);
     registerOnqueryMethod(Proto::Method::FileRead);
@@ -466,6 +555,10 @@ void EditorView::queryExec(const QString& queryName,
     {
         handleReady(queryId, persistent);
     }
+    else if(queryName == Proto::Method::AppInfo)
+    {
+        handleAppInfo(queryId, persistent);
+    }
     else if(queryName == Proto::Method::FileOpenDialog)
     {
         handleOpenDialog(queryId, persistent);
@@ -615,6 +708,20 @@ void EditorView::handleReady(qint64 queryId, bool persistent)
     replyOk(queryId, persistent, result);
 
     flushPendingEvents();
+}
+
+///应用与依赖库版本：Qt / CEF / Chromium / CEF 管理器 / 系统
+void EditorView::handleAppInfo(qint64 queryId, bool persistent)
+{
+    QJsonObject result;
+    result.insert(QStringLiteral("name"), QCoreApplication::applicationName());
+    result.insert(QStringLiteral("version"), QCoreApplication::applicationVersion());
+    result.insert(QStringLiteral("qtVersion"), QString::fromLatin1(qVersion()));
+    result.insert(QStringLiteral("cefVersion"), cefVersion());
+    result.insert(QStringLiteral("chromiumVersion"), chromiumVersion());
+    result.insert(QStringLiteral("managerVersion"), xhCefManager->versonString());
+    result.insert(QStringLiteral("osVersion"), QSysInfo::prettyProductName());
+    replyOk(queryId, persistent, result);
 }
 
 void EditorView::handleOpenDialog(qint64 queryId, bool persistent)
@@ -1285,6 +1392,44 @@ void EditorView::handleWorkspaceSave(qint64 queryId, bool persistent, const QVar
     const QJsonObject input = QJsonObject::fromVariantMap(param);
 
     ///路径统一换算成工程内相对路径，工程整体搬迁后仍能恢复
+    ///单个标签：绝对路径转相对路径，不在工程内的丢弃（返回空对象）
+    const auto convertTab = [this](const QJsonObject& inputTab) -> QJsonObject
+    {
+        QJsonObject tab = inputTab;
+        QString absPath;
+        if(! m_project.contains(tab.value(QStringLiteral("path")).toString(), absPath))
+        {
+            return QJsonObject();
+        }
+
+        const QString relPath = m_project.toRelative(absPath);
+        if(relPath.isEmpty())
+        {
+            return QJsonObject();
+        }
+
+        tab.remove(QStringLiteral("path"));
+        tab.insert(QStringLiteral("relPath"), relPath);
+        return tab;
+    };
+
+    ///活动文件路径同样换算；无法换算时返回空串
+    const auto convertActive = [this](const QString& active) -> QString
+    {
+        if(active.isEmpty())
+        {
+            return QString();
+        }
+
+        QString absActive;
+        if(! m_project.contains(active, absActive))
+        {
+            return QString();
+        }
+
+        return m_project.toRelative(absActive);
+    };
+
     QJsonArray tabs;
     const QJsonArray inputTabs = input.value(QStringLiteral("tabs")).toArray();
     for(const QJsonValue& value : inputTabs)
@@ -1294,44 +1439,87 @@ void EditorView::handleWorkspaceSave(qint64 queryId, bool persistent, const QVar
             continue;
         }
 
-        QJsonObject tab = value.toObject();
-        QString absPath;
-        if(! m_project.contains(tab.value(QStringLiteral("path")).toString(), absPath))
+        const QJsonObject tab = convertTab(value.toObject());
+        if(! tab.isEmpty())
         {
-            continue;
+            tabs.append(tab);
         }
-
-        const QString relPath = m_project.toRelative(absPath);
-        if(relPath.isEmpty())
-        {
-            continue;
-        }
-
-        tab.remove(QStringLiteral("path"));
-        tab.insert(QStringLiteral("relPath"), relPath);
-        tabs.append(tab);
     }
 
     state.insert(QStringLiteral("tabs"), tabs);
     state.insert(QStringLiteral("version"), 1);
 
-    const QString active = input.value(QStringLiteral("active")).toString();
-    QString absActive;
-    if(! active.isEmpty() && m_project.contains(active, absActive))
+    const QString active = convertActive(input.value(QStringLiteral("active")).toString());
+    if(active.isEmpty())
     {
-        const QString relActive = m_project.toRelative(absActive);
-        if(relActive.isEmpty())
-        {
-            state.remove(QStringLiteral("active"));
-        }
-        else
-        {
-            state.insert(QStringLiteral("active"), relActive);
-        }
+        state.remove(QStringLiteral("active"));
     }
     else
     {
-        state.remove(QStringLiteral("active"));
+        state.insert(QStringLiteral("active"), active);
+    }
+
+    ///分屏编辑组：每组独立保存相对路径标签与活动文件
+    if(input.contains(QStringLiteral("groups")))
+    {
+        QJsonArray groups;
+        const QJsonArray inputGroups = input.value(QStringLiteral("groups")).toArray();
+        for(const QJsonValue& value : inputGroups)
+        {
+            if(! value.isObject())
+            {
+                continue;
+            }
+
+            const QJsonObject inputGroup = value.toObject();
+            QJsonArray groupTabs;
+            for(const QJsonValue& tabValue : inputGroup.value(QStringLiteral("tabs")).toArray())
+            {
+                if(! tabValue.isObject())
+                {
+                    continue;
+                }
+
+                const QJsonObject tab = convertTab(tabValue.toObject());
+                if(! tab.isEmpty())
+                {
+                    groupTabs.append(tab);
+                }
+            }
+
+            QJsonObject group;
+            group.insert(QStringLiteral("tabs"), groupTabs);
+            group.insert(QStringLiteral("active"),
+                         convertActive(inputGroup.value(QStringLiteral("active")).toString()));
+            groups.append(group);
+        }
+
+        state.insert(QStringLiteral("groups"), groups);
+    }
+    else
+    {
+        state.remove(QStringLiteral("groups"));
+    }
+
+    ///拆分方向与活动组序号：方向非法时视为未拆分
+    const QString layout = input.value(QStringLiteral("layout")).toString();
+    if(layout == QStringLiteral("left") || layout == QStringLiteral("right")
+        || layout == QStringLiteral("up") || layout == QStringLiteral("down"))
+    {
+        state.insert(QStringLiteral("layout"), layout);
+    }
+    else
+    {
+        state.remove(QStringLiteral("layout"));
+    }
+
+    if(input.contains(QStringLiteral("activeGroup")))
+    {
+        state.insert(QStringLiteral("activeGroup"), input.value(QStringLiteral("activeGroup")).toInt());
+    }
+    else
+    {
+        state.remove(QStringLiteral("activeGroup"));
     }
 
     if(input.contains(QStringLiteral("sidebar")))

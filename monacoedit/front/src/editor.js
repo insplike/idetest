@@ -1,7 +1,10 @@
-///编辑器会话：多标签文档（每个文件独立 Monaco Model）+ 脏状态与光标同步
+///编辑器会话：多标签文档（每个文件独立 Monaco Model）+ 双编辑组（VS Code 式分屏）
+///文档模型全局共享，每个编辑组拥有独立的编辑器、标签栏与活动文件
 import { request } from './host.js';
 import { confirmAction } from './modal.js';
 import { createQuickPick } from './quickpick.js';
+import { createTabBar } from './tabs.js';
+import { createBreadcrumb } from './breadcrumb.js';
 import { detectLanguage, defaultFileName, imageMime } from './language.js';
 
 ///宿主接口集中定义：方法名和参数结构只在这里出现一次，便于查看与修改
@@ -25,6 +28,12 @@ const hostApi = {
     cursor: (line, column) => request('editor.cursor', { line, column }),
 };
 
+///可用的拆分方向：新编辑组相对当前组的位置
+const SPLIT_DIRECTIONS = ['left', 'right', 'up', 'down'];
+
+///欢迎页虚拟标签 id：只用于标签栏展示，不是真实文档
+const WELCOME_TAB_ID = '__welcome__';
+
 function baseName(path)
 {
     const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
@@ -36,17 +45,18 @@ function warn(error)
     console.warn(error && error.message ? error.message : error);
 }
 
-export function createEditorSession(monaco, container, tabBar, { onDocOpened = null } = {})
+///每个编辑组独立的编辑器实例（共享 Monaco Model，不共享视图）
+function createMonacoEditor(monaco, hostEl)
 {
-    const editor = monaco.editor.create(container, {
+    const editor = monaco.editor.create(hostEl, {
         value: '',
         language: 'plaintext',
-        theme: 'vs-dark',
         automaticLayout: true,
         fontSize: 14,
         tabSize: 4,
         insertSpaces: true,
         detectIndentation: false,
+        wordWrap: 'off',
         minimap: { enabled: true },
         ///目录层级由自定义面包屑（breadcrumb.js）提供，关闭原生仅含文件名的版本
         breadcrumbs: { enabled: false },
@@ -67,147 +77,128 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         initialModel.dispose();
     }
 
-    ///图片预览层：盖在编辑器上，图片标签激活时显示
-    const imageView = document.createElement('div');
-    imageView.className = 'image-preview hidden';
-    const imageEl = document.createElement('img');
-    imageEl.alt = '';
-    imageView.appendChild(imageEl);
-    container.appendChild(imageView);
+    return editor;
+}
 
-    ///二进制等不可编辑文件：不开编辑器模型，只盖一层提示
-    const binaryView = document.createElement('div');
-    binaryView.className = 'binary-preview hidden';
-    const binaryTitle = document.createElement('div');
-    binaryTitle.className = 'binary-preview-title';
-    binaryTitle.textContent = '无法在编辑器中显示该文件';
-    const binaryDetail = document.createElement('div');
-    binaryDetail.className = 'binary-preview-detail';
-    const binaryPath = document.createElement('div');
-    binaryPath.className = 'binary-preview-path';
-    const binaryOpen = document.createElement('button');
-    binaryOpen.type = 'button';
-    binaryOpen.className = 'binary-preview-open';
-    binaryOpen.textContent = '仍然打开';
-    binaryView.append(binaryTitle, binaryDetail, binaryPath, binaryOpen);
-    container.appendChild(binaryView);
-
-    let binaryDoc = null;
-
-    const quickPick = createQuickPick();
-
-    binaryOpen.addEventListener('click', () =>
-    {
-        if(! binaryDoc)
-        {
-            return;
-        }
-
-        ///像 VS Code 的「打开方式」：顶部弹出可搜索的编辑器列表
-        quickPick.open(
-            {
-                placeholder: '选择打开方式…',
-                items: [
-                    {
-                        id: 'text',
-                        label: '文本编辑器',
-                        description: '忽略二进制判定，按文本强制解码',
-                    },
-                ],
-            },
-            (item) =>
-            {
-                if(item.id === 'text')
-                {
-                    openBinaryAnyway(binaryDoc);
-                }
-            });
-    });
-
-    ///提示层「仍然打开」：忽略二进制限制，强制解码后替换当前标签
-    let binaryOpening = false;
-
-    async function openBinaryAnyway(doc)
-    {
-        if(! doc || doc.kind !== 'binary' || ! doc.path || binaryOpening)
-        {
-            return;
-        }
-
-        binaryOpening = true;
-
-        try
-        {
-            const file = await hostApi.readForce(doc.path);
-
-            ///占位标签的 id 可能来自相对路径或绝对路径，统一按路径清掉所有占位，
-            ///否则 openFile 的“同路径已存在”分支会复用占位文档，界面停在提示层
-            docs.forEach((other, key) =>
-            {
-                if(other === doc || (file.path && other.path === file.path))
-                {
-                    docs.delete(key);
-                }
-            });
-
-            ///强制下一次 activate 走完整分支（重建模型/隐藏提示层）
-            if(! docs.has(activeId))
-            {
-                activeId = null;
-            }
-
-            openFile(file);
-        }
-        catch(error)
-        {
-            binaryDetail.textContent = error && error.message
-                ? error.message
-                : '无法以文本方式打开该文件';
-        }
-        finally
-        {
-            binaryOpening = false;
-        }
-    }
-
-    function showBinary(doc)
-    {
-        binaryDoc = doc && doc.kind === 'binary' ? doc : null;
-
-        if(binaryDoc)
-        {
-            binaryDetail.textContent = doc.message || '二进制文件不支持预览';
-            binaryPath.textContent = doc.path || '';
-            binaryView.classList.remove('hidden');
-        }
-        else
-        {
-            binaryView.classList.add('hidden');
-        }
-    }
-
-    function showImage(doc)
-    {
-        if(doc && doc.kind === 'image')
-        {
-            imageEl.src = doc.dataUrl;
-            imageEl.alt = doc.name;
-            imageView.classList.remove('hidden');
-        }
-        else
-        {
-            imageEl.removeAttribute('src');
-            imageView.classList.add('hidden');
-        }
-    }
+export function createEditorSession(monaco, options = {})
+{
+    const groupsRoot = options.groupsRoot || null;
+    const primaryRefs = options.primary || null;
+    const onDocOpened = options.onDocOpened || null;
+    ///欢迎页快捷入口（打开文件 / 打开工程 / 搜索）由外部注入处理
+    const onWelcomeAction = options.onWelcomeAction || null;
+    const resolveTabPath = options.resolvePath || null;
 
     const docs = new Map();
-    let activeId = null;
+    ///编辑组：第一个为主组，拆分后增加一个副组
+    const groups = [];
+    let activeGroupId = null;
+    let splitDirection = null;
+    let groupSeq = 0;
     let untitledSeq = 0;
     let stateListener = null;
+    let contentListener = null;
+    let activeDocListener = null;
     let restoring = false;
     ///Lua 语言服务桥（由 main.js 注入）
     let lsp = null;
+    let projectRoot = '';
+    let binaryOpening = false;
+
+    const quickPick = createQuickPick();
+
+    ///------------- 编辑组基础查询 -------------
+
+    function groupById(id)
+    {
+        return groups.find((group) => group.id === id) || null;
+    }
+
+    function primaryGroup()
+    {
+        return groups[0] || null;
+    }
+
+    function activeGroup()
+    {
+        return groupById(activeGroupId) || groups[0] || null;
+    }
+
+    function groupOf(docId)
+    {
+        return groups.find((group) => group.openIds.indexOf(docId) >= 0) || null;
+    }
+
+    function activeDoc(groupId)
+    {
+        const group = groupById(groupId) || activeGroup();
+        return group ? (docs.get(group.activeId) || null) : null;
+    }
+
+    function isActiveInActiveGroup(docId)
+    {
+        const group = activeGroup();
+        return !! (group && group.activeId === docId);
+    }
+
+    ///------------- 通知外部 -------------
+
+    ///标签/光标变化时通知外部（工作区记忆据此做防抖保存）
+    function notifyStateChanged()
+    {
+        ///恢复过程中标签尚未齐全，先不触发保存
+        if(! stateListener || restoring)
+        {
+            return;
+        }
+
+        try
+        {
+            stateListener();
+        }
+        catch(error)
+        {
+            warn(error);
+        }
+    }
+
+    ///活动文件切换（供 Markdown 预览等旁路视图刷新）
+    function notifyActiveDocChanged()
+    {
+        if(! activeDocListener)
+        {
+            return;
+        }
+
+        try
+        {
+            activeDocListener();
+        }
+        catch(error)
+        {
+            warn(error);
+        }
+    }
+
+    ///任意模型内容变化（Markdown 预览据此刷新）
+    function notifyContentChanged()
+    {
+        if(! contentListener)
+        {
+            return;
+        }
+
+        try
+        {
+            contentListener();
+        }
+        catch(error)
+        {
+            warn(error);
+        }
+    }
+
+    ///------------- 语言服务 -------------
 
     function isLuaModel(model)
     {
@@ -274,49 +265,246 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         });
     }
 
-    ///标签/光标变化时通知外部（工作区记忆据此做防抖保存）
-    function notifyStateChanged()
+    ///------------- 编辑组视图层 -------------
+
+    ///图片/二进制提示层：盖在编辑器上，跟随各编辑组独立显示
+    function attachViews(group)
     {
-        ///恢复过程中标签尚未齐全，先不触发保存
-        if(! stateListener || restoring)
+        const host = group.hostEl;
+
+        const imageView = document.createElement('div');
+        imageView.className = 'image-preview hidden';
+        const imageEl = document.createElement('img');
+        imageEl.alt = '';
+        imageView.appendChild(imageEl);
+        host.appendChild(imageView);
+
+        const binaryView = document.createElement('div');
+        binaryView.className = 'binary-preview hidden';
+        const binaryTitle = document.createElement('div');
+        binaryTitle.className = 'binary-preview-title';
+        binaryTitle.textContent = '无法在编辑器中显示该文件';
+        const binaryDetail = document.createElement('div');
+        binaryDetail.className = 'binary-preview-detail';
+        const binaryPath = document.createElement('div');
+        binaryPath.className = 'binary-preview-path';
+        const binaryOpen = document.createElement('button');
+        binaryOpen.type = 'button';
+        binaryOpen.className = 'binary-preview-open';
+        binaryOpen.textContent = '仍然打开';
+        binaryView.append(binaryTitle, binaryDetail, binaryPath, binaryOpen);
+        host.appendChild(binaryView);
+
+        ///欢迎页：组内没有任何标签时显示，不作为标签存在（替代空白「未命名」）
+        const welcomeView = document.createElement('div');
+        welcomeView.className = 'welcome-view hidden';
+
+        const welcomeInner = document.createElement('div');
+        welcomeInner.className = 'welcome-inner';
+
+        const welcomeTitle = document.createElement('div');
+        welcomeTitle.className = 'welcome-title';
+        welcomeTitle.textContent = 'Monaco Lua Editor';
+
+        const welcomeSubtitle = document.createElement('div');
+        welcomeSubtitle.className = 'welcome-subtitle';
+        welcomeSubtitle.textContent = '从左侧打开文件，或使用下面的快捷入口开始';
+
+        const welcomeActions = document.createElement('div');
+        welcomeActions.className = 'welcome-actions';
+
+        [
+            { action: 'openFile', label: '打开文件…', key: 'Ctrl+O' },
+            { action: 'openFolder', label: '打开工程文件夹…', key: '' },
+            { action: 'search', label: '在工作区中搜索', key: 'Ctrl+Shift+F' },
+        ].forEach((item) =>
+        {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'welcome-action';
+
+            const label = document.createElement('span');
+            label.className = 'welcome-action-label';
+            label.textContent = item.label;
+            button.appendChild(label);
+
+            if(item.key)
+            {
+                const key = document.createElement('span');
+                key.className = 'welcome-action-key';
+                key.textContent = item.key;
+                button.appendChild(key);
+            }
+
+            button.addEventListener('click', () =>
+            {
+                if(onWelcomeAction)
+                {
+                    ///带上所属编辑组：欢迎页所在组就是打开目标组
+                    onWelcomeAction(item.action, group.id);
+                }
+            });
+            welcomeActions.appendChild(button);
+        });
+
+        welcomeInner.append(welcomeTitle, welcomeSubtitle, welcomeActions);
+        welcomeView.appendChild(welcomeInner);
+        host.appendChild(welcomeView);
+
+        group.welcomeView = welcomeView;
+
+        group.imageView = imageView;
+        group.imageEl = imageEl;
+        group.binaryView = binaryView;
+        group.binaryDetail = binaryDetail;
+        group.binaryPath = binaryPath;
+        group.binaryDoc = null;
+
+        binaryOpen.addEventListener('click', () =>
+        {
+            if(! group.binaryDoc)
+            {
+                return;
+            }
+
+            ///像 VS Code 的「打开方式」：顶部弹出可搜索的编辑器列表
+            quickPick.open(
+                {
+                    placeholder: '选择打开方式…',
+                    items: [
+                        {
+                            id: 'text',
+                            label: '文本编辑器',
+                            description: '忽略二进制判定，按文本强制解码',
+                        },
+                    ],
+                },
+                (item) =>
+                {
+                    if(item.id === 'text')
+                    {
+                        openBinaryAnyway(group.binaryDoc, group);
+                    }
+                });
+        });
+    }
+
+    function showBinary(group, doc)
+    {
+        group.binaryDoc = doc && doc.kind === 'binary' ? doc : null;
+
+        if(group.binaryDoc)
+        {
+            group.binaryDetail.textContent = doc.message || '二进制文件不支持预览';
+            group.binaryPath.textContent = doc.path || '';
+            group.binaryView.classList.remove('hidden');
+        }
+        else
+        {
+            group.binaryView.classList.add('hidden');
+        }
+    }
+
+    function showImage(group, doc)
+    {
+        if(doc && doc.kind === 'image')
+        {
+            group.imageEl.src = doc.dataUrl;
+            group.imageEl.alt = doc.name;
+            group.imageView.classList.remove('hidden');
+        }
+        else
+        {
+            group.imageEl.removeAttribute('src');
+            group.imageView.classList.add('hidden');
+        }
+    }
+
+    function renderTabs(group)
+    {
+        if(! group || ! group.tabBar)
         {
             return;
         }
 
-        try
-        {
-            stateListener();
-        }
-        catch(error)
-        {
-            warn(error);
-        }
-    }
+        ///组内没有标签且欢迎页未被关闭时，把欢迎页作为虚拟标签渲染
+        const empty = group.openIds.length === 0;
+        const showWelcome = empty && ! group.welcomeDismissed;
 
-    function activeDoc()
-    {
-        return docs.get(activeId) || null;
-    }
-
-    function renderTabs()
-    {
-        tabBar.render(
-            Array.from(docs.values()).map((doc) => ({
+        const items = group.openIds
+            .map((id) => docs.get(id))
+            .filter(Boolean)
+            .map((doc) => ({
                 id: doc.id,
                 name: doc.name,
                 path: doc.path,
                 dirty: doc.dirty,
-            })),
-            activeId,
-        );
+                languageId: doc.model && ! doc.model.isDisposed() ? doc.model.getLanguageId() : '',
+            }));
+
+        if(showWelcome)
+        {
+            items.push({
+                id: WELCOME_TAB_ID,
+                name: '欢迎',
+                path: '',
+                dirty: false,
+                languageId: '',
+                virtual: true,
+            });
+        }
+
+        group.tabBar.render(items, showWelcome ? WELCOME_TAB_ID : group.activeId);
+
+        ///欢迎页只在空组且未被关闭时显示，打开文件后自动隐藏
+        if(group.welcomeView)
+        {
+            group.welcomeView.classList.toggle('hidden', ! showWelcome);
+        }
+    }
+
+    ///聚焦欢迎页：不改变活动文档，只让该编辑组成为活动组
+    function focusWelcome(group)
+    {
+        setActiveGroup(group);
+        updateBreadcrumb(group);
+        updateTitle();
+    }
+
+    ///关闭欢迎标签：与关闭组内最后一个标签一致，分屏时解散该组
+    function dismissWelcome(group)
+    {
+        if(collapseGroup(group))
+        {
+            return;
+        }
+
+        group.welcomeDismissed = true;
+        renderTabs(group);
+    }
+
+    function renderAllTabs()
+    {
+        groups.forEach((group) => renderTabs(group));
     }
 
     function updateTitle()
     {
         const doc = activeDoc();
-        const name = doc ? doc.name : '未命名';
+        const name = doc ? doc.name : '';
         const pending = doc && doc.dirty ? '* ' : '';
-        document.title = `${pending}${name} - Monaco Lua Editor`;
+        document.title = name ? `${pending}${name} - Monaco Lua Editor` : 'Monaco Lua Editor';
+    }
+
+    function updateBreadcrumb(group)
+    {
+        if(! group || ! group.breadcrumb)
+        {
+            return;
+        }
+
+        const doc = docs.get(group.activeId);
+        group.breadcrumb.setPath(doc ? doc.path : '');
     }
 
     ///把当前活动文档的路径/编码/换行/脏状态同步给宿主，驱动标题栏与状态栏
@@ -330,6 +518,68 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         }).catch(warn);
     }
 
+    function updateGroupActiveClass()
+    {
+        groups.forEach((group) => group.element.classList.toggle('active', group.id === activeGroupId));
+    }
+
+    ///切换活动编辑组：只改变焦点归属，标题/状态栏由调用方同步
+    function setActiveGroup(group)
+    {
+        if(! group || activeGroupId === group.id)
+        {
+            return;
+        }
+
+        activeGroupId = group.id;
+        updateGroupActiveClass();
+        ///标题跟随活动组：空组（欢迎页）也要显示应用名
+        updateTitle();
+        notifyActiveDocChanged();
+        notifyStateChanged();
+    }
+
+    ///两组布局：方向决定 DOM 顺序的视觉排列
+    function applyLayout()
+    {
+        if(! groupsRoot)
+        {
+            return;
+        }
+
+        const split = groups.length > 1;
+        groupsRoot.classList.toggle('is-split', split);
+
+        if(split && splitDirection)
+        {
+            groupsRoot.dataset.layout = splitDirection;
+        }
+        else
+        {
+            delete groupsRoot.dataset.layout;
+        }
+    }
+
+    function layoutAll()
+    {
+        groups.forEach((group) => group.editor.layout());
+    }
+
+    ///保存当前组的活动文档视图状态与光标，供组内切标签/工作区记忆使用
+    function saveGroupView(group)
+    {
+        const doc = docs.get(group.activeId);
+        if(! doc || ! doc.model || ! group.editor.getModel())
+        {
+            return;
+        }
+
+        group.viewStates.set(doc.id, group.editor.saveViewState());
+        group.cursors.set(doc.id, group.editor.getPosition());
+    }
+
+    ///------------- 文档创建与内容变更 -------------
+
     function handleContentChanged(doc)
     {
         if(doc.applying)
@@ -338,6 +588,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         }
 
         scheduleLspChange(doc);
+        notifyContentChanged();
 
         const dirty = doc.model.getAlternativeVersionId() !== doc.savedVersionId;
         if(dirty === doc.dirty)
@@ -346,9 +597,15 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         }
 
         doc.dirty = dirty;
-        renderTabs();
+        groups.forEach((group) =>
+        {
+            if(group.openIds.indexOf(doc.id) >= 0)
+            {
+                renderTabs(group);
+            }
+        });
 
-        if(doc.id === activeId)
+        if(isActiveInActiveGroup(doc.id))
         {
             updateTitle();
             hostApi.dirty(dirty).catch(warn);
@@ -383,7 +640,6 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             eol: file.eol || 'lf',
             mtime: Number(file.mtime) || 0,
             model,
-            viewState: null,
             savedVersionId: model.getAlternativeVersionId(),
             dirty: false,
             applying: false,
@@ -418,7 +674,6 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             eol: '',
             mtime: Number(file.mtime) || 0,
             model: null,
-            viewState: null,
             savedVersionId: 0,
             dirty: false,
             applying: false,
@@ -442,7 +697,6 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             eol: '',
             mtime: 0,
             model: null,
-            viewState: null,
             savedVersionId: 0,
             dirty: false,
             applying: false,
@@ -457,9 +711,15 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
     {
         doc.savedVersionId = doc.model.getAlternativeVersionId();
         doc.dirty = false;
-        renderTabs();
+        groups.forEach((group) =>
+        {
+            if(group.openIds.indexOf(doc.id) >= 0)
+            {
+                renderTabs(group);
+            }
+        });
 
-        if(doc.id === activeId)
+        if(isActiveInActiveGroup(doc.id))
         {
             updateTitle();
             hostApi.dirty(false).catch(warn);
@@ -468,7 +728,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         notifyStateChanged();
     }
 
-    ///另存为后路径变化，需要把标签从旧键迁移到新键
+    ///另存为后路径变化，需要把标签从旧键迁移到新键（所有编辑组同步）
     function rekey(doc, newPath)
     {
         if(! newPath || newPath === doc.path)
@@ -476,50 +736,82 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             return;
         }
 
-        const wasActive = activeId === doc.id;
-        docs.delete(doc.id);
+        const oldId = doc.id;
+        docs.delete(oldId);
 
         doc.path = newPath;
         doc.id = newPath;
         doc.name = baseName(newPath);
         docs.set(doc.id, doc);
 
-        if(wasActive)
+        groups.forEach((group) =>
         {
-            activeId = doc.id;
-        }
+            const index = group.openIds.indexOf(oldId);
+            if(index >= 0)
+            {
+                group.openIds[index] = doc.id;
+            }
+
+            if(group.activeId === oldId)
+            {
+                group.activeId = doc.id;
+            }
+
+            if(group.viewStates.has(oldId))
+            {
+                group.viewStates.set(doc.id, group.viewStates.get(oldId));
+                group.viewStates.delete(oldId);
+            }
+
+            if(group.cursors.has(oldId))
+            {
+                group.cursors.set(doc.id, group.cursors.get(oldId));
+                group.cursors.delete(oldId);
+            }
+        });
     }
 
-    function activate(id)
+    ///------------- 激活/打开/关闭 -------------
+
+    function activate(id, groupId)
     {
+        const group = groupById(groupId) || activeGroup();
         const next = docs.get(id);
-        if(! next)
+        if(! group || ! next)
         {
             return;
+        }
+
+        ///打开真实文档后重置欢迎页关闭状态，下次空组重新显示
+        group.welcomeDismissed = false;
+
+        if(group.openIds.indexOf(id) < 0)
+        {
+            group.openIds.push(id);
         }
 
         ///已激活时直接返回；但如果该路径的文档被就地替换（如二进制「仍然打开」
         ///删除占位标签后同一 id 换成文本模型），需要继续重建视图
-        if(id === activeId && editor.getModel() === (next.model || null))
+        if(group.activeId === id && group.editor.getModel() === (next.model || null))
         {
+            setActiveGroup(group);
+            group.editor.focus();
+            renderTabs(group);
+            updateBreadcrumb(group);
             return;
         }
 
-        const current = activeDoc();
-        if(current && current.model)
-        {
-            current.viewState = editor.saveViewState();
-            current.cursor = editor.getPosition();
-        }
+        saveGroupView(group);
 
-        activeId = id;
-        showImage(next);
-        showBinary(next);
-        editor.setModel(next.model || null);
+        group.activeId = id;
+        showImage(group, next);
+        showBinary(group, next);
+        group.editor.setModel(next.model || null);
 
-        if(next.viewState)
+        const viewState = group.viewStates.get(id);
+        if(viewState)
         {
-            editor.restoreViewState(next.viewState);
+            group.editor.restoreViewState(viewState);
         }
 
         ///恢复工作区时记录的定位：模型就绪后再跳到目标行列
@@ -527,31 +819,42 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         {
             const position = next.restorePosition;
             next.restorePosition = null;
-            editor.setPosition({ lineNumber: position.line, column: position.column });
-            editor.revealLineInCenter(position.line);
+            group.editor.setPosition({ lineNumber: position.line, column: position.column });
+            group.editor.revealLineInCenter(position.line);
         }
 
-        editor.focus();
-        renderTabs();
+        setActiveGroup(group);
+        group.editor.focus();
+        renderTabs(group);
         updateTitle();
         syncHost(next);
+        updateBreadcrumb(group);
+        notifyActiveDocChanged();
         notifyStateChanged();
     }
 
-    ///打开或激活一个文档；同一路径只会存在一个标签
-    function openFile(file)
+    ///打开或激活一个文档；同一路径只会存在一个文档，可同时出现在多个编辑组
+    function openFile(file, groupId)
     {
+        if(! file)
+        {
+            return null;
+        }
+
+        const group = groupById(groupId) || activeGroup();
         const path = file.path || '';
+
         if(path && docs.has(path))
         {
-            activate(path);
+            const existing = docs.get(path);
+            activate(existing.id, group ? group.id : undefined);
             ///重新激活也算一次使用，用于刷新“最近打开”顺序
             if(onDocOpened)
             {
-                onDocOpened(docs.get(path));
+                onDocOpened(existing);
             }
 
-            return docs.get(path);
+            return existing;
         }
 
         const doc = file.image
@@ -559,7 +862,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             : (file.binary
                 ? createBinaryDoc(path, file.message || '二进制文件不支持预览')
                 : createDoc(file));
-        activate(doc.id);
+        activate(doc.id, group ? group.id : undefined);
 
         if(onDocOpened)
         {
@@ -569,8 +872,73 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         return doc;
     }
 
+    ///二进制「仍然打开」：忽略二进制限制，强制解码后替换当前标签
+    async function openBinaryAnyway(doc, group)
+    {
+        if(! doc || doc.kind !== 'binary' || ! doc.path || binaryOpening)
+        {
+            return;
+        }
+
+        binaryOpening = true;
+
+        const targetGroup = group || groupOf(doc.id) || activeGroup();
+
+        try
+        {
+            const file = await hostApi.readForce(doc.path);
+
+            ///占位标签的 id 可能来自相对路径或绝对路径，统一按路径清掉所有占位，
+            ///否则 openFile 的“同路径已存在”分支会复用占位文档，界面停在提示层
+            const removeIds = [];
+            docs.forEach((other, key) =>
+            {
+                if(other === doc || (file.path && other.path === file.path))
+                {
+                    removeIds.push(key);
+                }
+            });
+
+            removeIds.forEach((id) => docs.delete(id));
+
+            groups.forEach((item) =>
+            {
+                const before = item.openIds.length;
+                item.openIds = item.openIds.filter((id) => removeIds.indexOf(id) < 0);
+
+                if(removeIds.indexOf(item.activeId) >= 0)
+                {
+                    item.activeId = null;
+                    item.editor.setModel(null);
+                    showImage(item, null);
+                    showBinary(item, null);
+                }
+
+                if(before !== item.openIds.length)
+                {
+                    renderTabs(item);
+                }
+            });
+
+            openFile(file, targetGroup ? targetGroup.id : undefined);
+        }
+        catch(error)
+        {
+            if(targetGroup)
+            {
+                targetGroup.binaryDetail.textContent = error && error.message
+                    ? error.message
+                    : '无法以文本方式打开该文件';
+            }
+        }
+        finally
+        {
+            binaryOpening = false;
+        }
+    }
+
     ///菜单/快捷键“打开”：由宿主弹系统文件对话框
-    async function open()
+    async function open(groupId)
     {
         const result = await hostApi.openDialog();
         if(! result || result.cancel)
@@ -578,29 +946,29 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             return null;
         }
 
-        return openFile(result);
+        return openFile(result, groupId);
     }
 
     ///最近文件：按绝对路径打开，可跨工程
-    async function openPath(absPath)
+    async function openPath(absPath, groupId)
     {
         const result = await hostApi.openPath(absPath);
-        return openFile(result);
+        return openFile(result, groupId);
     }
 
     ///工程文件树点击：按相对路径向宿主请求文件内容（图片走预览接口）
-    async function openByRelPath(relPath)
+    async function openByRelPath(relPath, groupId)
     {
         if(imageMime(relPath))
         {
             const result = await hostApi.readImage(relPath);
-            return openFile(Object.assign({}, result, { image: true }));
+            return openFile(Object.assign({}, result, { image: true }), groupId);
         }
 
         try
         {
             const result = await hostApi.read(relPath);
-            return openFile(result);
+            return openFile(result, groupId);
         }
         catch(error)
         {
@@ -608,16 +976,16 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             const message = String(error && error.message ? error.message : error);
             if(message.indexOf('二进制') >= 0 || /binary/i.test(message))
             {
-                return openFile({ path: relPath, binary: true, message });
+                return openFile({ path: relPath, binary: true, message }, groupId);
             }
 
             throw error;
         }
     }
 
-    async function save()
+    async function save(groupId)
     {
-        const doc = activeDoc();
+        const doc = activeDoc(groupId);
         if(! doc || ! doc.model)
         {
             return null;
@@ -626,7 +994,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         ///未命名文档保存等同另存为
         if(! doc.path)
         {
-            return saveAs();
+            return saveAs(groupId);
         }
 
         ///保存前先把最新内容同步给语言服务，避免 didSave 早于 didChange
@@ -651,9 +1019,9 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         return result;
     }
 
-    async function saveAs()
+    async function saveAs(groupId)
     {
-        const doc = activeDoc();
+        const doc = activeDoc(groupId);
         if(! doc || ! doc.model)
         {
             return null;
@@ -685,16 +1053,132 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         return result;
     }
 
-    ///关闭标签：脏文档先确认，关掉最后一个时自动补一个空白标签
-    async function close(id)
+    function isOpenElsewhere(docId, exceptGroupId)
     {
-        const doc = docs.get(id);
-        if(! doc)
+        return groups.some((group) => group.id !== exceptGroupId && group.openIds.indexOf(docId) >= 0);
+    }
+
+    ///从单个编辑组移除标签；若移走的是活动标签，按邻近规则切换
+    function removeFromGroup(group, id)
+    {
+        const index = group.openIds.indexOf(id);
+        if(index < 0)
         {
             return;
         }
 
-        if(doc.dirty)
+        group.openIds.splice(index, 1);
+
+        if(group.activeId === id)
+        {
+            group.activeId = null;
+            group.editor.setModel(null);
+            showImage(group, null);
+            showBinary(group, null);
+
+            const nextId = group.openIds[index] || group.openIds[index - 1];
+            if(nextId)
+            {
+                activate(nextId, group.id);
+            }
+            else
+            {
+                handleEmptyGroup(group);
+            }
+        }
+        else
+        {
+            renderTabs(group);
+        }
+    }
+
+    ///解散一个编辑组：分屏时销毁该组，标签并到留存的主组
+    function collapseGroup(group)
+    {
+        if(groups.length < 2)
+        {
+            return false;
+        }
+
+        const main = groups[0];
+
+        ///主组不能销毁：把副组的标签并进主组，再移除副组，分屏随之结束
+        if(group === main)
+        {
+            const secondary = groups[1];
+            const active = secondary.activeId;
+
+            secondary.openIds.forEach((id) =>
+            {
+                if(main.openIds.indexOf(id) < 0)
+                {
+                    main.openIds.push(id);
+                }
+            });
+
+            main.activeId = active && docs.has(active) ? active : (main.openIds[0] || null);
+            main.welcomeDismissed = false;
+            removeGroup(secondary);
+
+            if(main.activeId)
+            {
+                activate(main.activeId, main.id);
+            }
+            else
+            {
+                renderTabs(main);
+                updateBreadcrumb(main);
+                updateTitle();
+                notifyActiveDocChanged();
+                notifyStateChanged();
+            }
+
+            return true;
+        }
+
+        ///副组直接销毁，主组保持原状
+        main.welcomeDismissed = false;
+        removeGroup(group);
+        renderTabs(main);
+        return true;
+    }
+
+    ///组内最后一个标签被关掉：分屏时解散该组，只剩一个组时回到欢迎页
+    function handleEmptyGroup(group)
+    {
+        if(collapseGroup(group))
+        {
+            return;
+        }
+
+        group.activeId = null;
+        group.editor.setModel(null);
+        showImage(group, null);
+        showBinary(group, null);
+        ///回到空态时重新显示欢迎标签
+        group.welcomeDismissed = false;
+        renderTabs(group);
+        updateBreadcrumb(group);
+        updateTitle();
+        notifyActiveDocChanged();
+        notifyStateChanged();
+    }
+
+    ///关闭标签：脏文档先确认，关掉最后一个时自动补一个空白标签
+    ///同一文档在多个组打开时，只在最后一个组关闭时销毁模型
+    async function close(id, groupId)
+    {
+        ///显式指定了编辑组时不再回退到活动组：组可能已在关闭过程中被合并掉
+        const group = groupId ? groupById(groupId) : activeGroup();
+        const doc = docs.get(id);
+        if(! group || ! doc)
+        {
+            return;
+        }
+
+        const lastOccurrence = ! isOpenElsewhere(id, group.id);
+
+        if(doc.dirty && lastOccurrence)
         {
             const confirmed = await confirmAction({
                 title: '未保存',
@@ -707,86 +1191,102 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             }
         }
 
-        const wasActive = id === activeId;
-        docs.delete(id);
+        removeFromGroup(group, id);
 
-        ///源文件关闭时连带关闭它的预览标签
-        const previewId = `preview:${id}`;
-        if(docs.has(previewId))
+        ///源文件关闭时连带关闭它在所有编辑组里的预览标签
+        if(lastOccurrence)
         {
-            docs.delete(previewId);
-            if(activeId === previewId)
+            const previewId = `preview:${id}`;
+            if(docs.has(previewId))
             {
-                editor.setModel(null);
-                activeId = null;
+                const preview = docs.get(previewId);
+                groups.slice().forEach((item) =>
+                {
+                    if(item.openIds.indexOf(previewId) >= 0)
+                    {
+                        removeFromGroup(item, previewId);
+                    }
+                });
+                docs.delete(previewId);
+                if(preview.subscription)
+                {
+                    preview.subscription.dispose();
+                }
             }
-        }
 
-        if(wasActive)
-        {
-            editor.setModel(null);
-            activeId = null;
-        }
-
-        if(doc.lspTimer)
-        {
-            clearTimeout(doc.lspTimer);
-            doc.lspTimer = null;
-        }
-
-        if(lsp && doc.model)
-        {
-            lsp.closeDocument(doc.model);
-        }
-
-        if(doc.subscription)
-        {
-            doc.subscription.dispose();
-        }
-
-        if(doc.model)
-        {
-            doc.model.dispose();
-        }
-
-        if(wasActive)
-        {
-            const remaining = Array.from(docs.keys());
-            if(remaining.length > 0)
+            if(doc.lspTimer)
             {
-                activate(remaining[remaining.length - 1]);
+                clearTimeout(doc.lspTimer);
+                doc.lspTimer = null;
             }
-            else
+
+            if(lsp && doc.model)
             {
-                openFile({ path: '', content: '' });
+                lsp.closeDocument(doc.model);
             }
-        }
-        else
-        {
-            renderTabs();
+
+            if(doc.subscription)
+            {
+                doc.subscription.dispose();
+            }
+
+            if(doc.model)
+            {
+                doc.model.dispose();
+            }
+
+            docs.delete(id);
         }
 
+        renderTabs(group);
+        notifyActiveDocChanged();
         notifyStateChanged();
     }
 
     ///关闭除指定标签外的其它标签
-    async function closeOthers(id)
+    async function closeOthers(id, groupId)
     {
-        for(const docId of Array.from(docs.keys()))
+        const group = groupById(groupId) || activeGroup();
+        if(! group)
         {
+            return;
+        }
+
+        for(const docId of group.openIds.slice())
+        {
+            ///目标组可能在关闭过程中被合并掉，避免误关到其它组的同名标签
+            if(groups.indexOf(group) < 0)
+            {
+                return;
+            }
+
             if(docId !== id)
             {
-                await close(docId);
+                await close(docId, group.id);
             }
         }
     }
 
-    ///关闭全部标签（最后一个关掉后会自动补一个空白标签）
-    async function closeAll()
+    ///关闭当前组全部标签（关掉最后一个后回到欢迎页，不再补空白标签）
+    async function closeAll(groupId)
     {
-        for(const docId of Array.from(docs.keys()))
+        const group = groupById(groupId) || activeGroup();
+        if(! group)
         {
-            await close(docId);
+            return;
+        }
+
+        for(const docId of group.openIds.slice())
+        {
+            if(groups.indexOf(group) < 0)
+            {
+                return;
+            }
+
+            if(docs.has(docId))
+            {
+                await close(docId, group.id);
+            }
         }
     }
 
@@ -799,9 +1299,9 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             return;
         }
 
-        const wasActive = doc.id === activeId;
+        const wasActive = isActiveInActiveGroup(doc.id);
         rekey(doc, newPath);
-        renderTabs();
+        renderAllTabs();
         updateTitle();
 
         if(wasActive)
@@ -812,16 +1312,22 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         notifyStateChanged();
     }
 
-    ///文件被删除/移入回收站：只关闭干净标签，脏文档保留供另存
-    function closeByPath(path)
+    ///在所有编辑组中关闭指定路径的干净标签
+    async function closeByPath(path)
     {
         const doc = path ? docs.get(path) : null;
         if(! doc || doc.dirty)
         {
-            return Promise.resolve();
+            return;
         }
 
-        return close(doc.id);
+        for(const group of groups.slice())
+        {
+            if(group.openIds.indexOf(doc.id) >= 0)
+            {
+                await close(doc.id, group.id);
+            }
+        }
     }
 
     ///外部修改已打开文件：干净文档静默重载，脏文档先确认；mtime 为 0 表示文件已不存在
@@ -891,9 +1397,16 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         doc.encoding = file.encoding || doc.encoding;
         doc.eol = file.eol || doc.eol;
 
-        renderTabs();
+        groups.forEach((group) =>
+        {
+            if(group.openIds.indexOf(doc.id) >= 0)
+            {
+                renderTabs(group);
+            }
+        });
+        notifyContentChanged();
 
-        if(doc.id === activeId)
+        if(isActiveInActiveGroup(doc.id))
         {
             updateTitle();
             hostApi.dirty(false).catch(warn);
@@ -944,89 +1457,353 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         return changed;
     }
 
-    ///导出当前标签与光标快照，供工作区记忆保存
-    function getState()
+    ///------------- 拆分 / 合并 / 标签跨组移动 -------------
+
+    ///创建一个副编辑组（DOM + 编辑器 + 标签栏 + 面包屑）
+    function createSecondaryGroup()
     {
-        const tabs = [];
-        let activePath = '';
+        const element = document.createElement('div');
+        element.className = 'editor-group';
+        element.innerHTML = '<div class="tab-bar-row">'
+            + '<div class="tab-bar"></div>'
+            + '<button class="tab-list-btn group-unsplit" type="button" title="合并编辑器组" data-tip="合并编辑器组">×</button>'
+            + '</div>'
+            + '<div class="breadcrumb"></div>'
+            + '<div class="editor-body"><div class="editor-main">'
+            + '<div class="editor-host"></div>'
+            + '<div class="markdown-preview" hidden></div>'
+            + '</div></div>';
 
-        docs.forEach((doc) =>
+        if(groupsRoot)
         {
-            ///图片标签不参与工作区恢复
-            if(! doc.path || ! doc.model)
-            {
-                return;
-            }
+            groupsRoot.appendChild(element);
+        }
 
-            const position = doc.id === activeId ? editor.getPosition() : doc.cursor;
-            tabs.push({
-                path: doc.path,
-                line: position ? position.lineNumber : 1,
-                column: position ? position.column : 1,
-            });
-
-            if(doc.id === activeId)
-            {
-                activePath = doc.path;
-            }
+        const group = setupGroup(element, {
+            tabBarEl: element.querySelector('.tab-bar'),
+            breadcrumbEl: element.querySelector('.breadcrumb'),
+            hostEl: element.querySelector('.editor-host'),
+            previewEl: element.querySelector('.markdown-preview'),
         });
 
-        return { tabs, active: activePath };
+        const unsplitBtn = element.querySelector('.group-unsplit');
+        unsplitBtn.addEventListener('click', () => unsplit());
+
+        return group;
     }
 
-    ///按工作区记忆恢复标签；relPath 由宿主换算，工程搬迁后仍可用
-    async function restoreState(state)
+    ///销毁一个编辑组：不销毁共享的 Monaco Model
+    function removeGroup(group)
     {
-        const tabs = (state && state.tabs) || [];
-        if(tabs.length === 0)
+        const index = groups.indexOf(group);
+        if(index < 0)
         {
             return;
         }
 
-        const targetRel = state.active || '';
+        groups.splice(index, 1);
+        group.disposables.forEach((disposable) => disposable.dispose());
+        group.editor.dispose();
+        group.element.remove();
+
+        if(activeGroupId === group.id)
+        {
+            const next = groups[0];
+            activeGroupId = next ? next.id : null;
+            updateGroupActiveClass();
+            const doc = activeDoc();
+            if(doc)
+            {
+                updateTitle();
+                syncHost(doc);
+            }
+        }
+
+        if(groups.length < 2)
+        {
+            splitDirection = null;
+        }
+
+        applyLayout();
+        notifyActiveDocChanged();
+        notifyStateChanged();
+    }
+
+    ///拆分编辑器：首次拆出副组，已拆分时只调整方向
+    function splitEditor(direction, docId, sourceGroupId)
+    {
+        const dir = SPLIT_DIRECTIONS.indexOf(direction) >= 0 ? direction : 'right';
+        const source = groupById(sourceGroupId) || activeGroup();
+
+        ///已经拆分：调整方向，并把目标文档复制到副组
+        if(groups.length > 1)
+        {
+            splitDirection = dir;
+            applyLayout();
+
+            const secondary = groups[1];
+            const id = docId || (source ? source.activeId : null);
+            if(id && docs.has(id))
+            {
+                activate(id, secondary.id);
+            }
+
+            layoutAll();
+            notifyStateChanged();
+            return;
+        }
+
+        const targetId = docId || (source ? source.activeId : null);
+        const secondary = createSecondaryGroup();
+        groups.push(secondary);
+        splitDirection = dir;
+        applyLayout();
+        updateGroupActiveClass();
+
+        ///拆分时把当前文件复制到新组（两个组显示同一文档，模型共享）
+        if(targetId && docs.has(targetId))
+        {
+            activate(targetId, secondary.id);
+        }
+        else
+        {
+            ///没有可复制的文档时副组保持空态并显示欢迎页，并接管焦点
+            renderTabs(secondary);
+            setActiveGroup(secondary);
+        }
+
+        layoutAll();
+        notifyStateChanged();
+    }
+
+    ///合并副组：标签并回主组后销毁副组
+    function unsplit()
+    {
+        if(groups.length < 2)
+        {
+            return;
+        }
+
+        const main = groups[0];
+        const secondary = groups[groups.length - 1];
+        const secondaryActive = secondary.activeId;
+
+        secondary.openIds.forEach((id) =>
+        {
+            if(main.openIds.indexOf(id) < 0)
+            {
+                main.openIds.push(id);
+            }
+        });
+
+        if(! main.activeId && secondaryActive)
+        {
+            main.activeId = secondaryActive;
+        }
+
+        removeGroup(secondary);
+
+        const targetId = main.activeId || main.openIds[0];
+        if(targetId && docs.has(targetId))
+        {
+            activate(targetId, main.id);
+        }
+
+        renderTabs(main);
+        notifyStateChanged();
+    }
+
+    ///把标签移动到另一个编辑组（拖拽标签栏时使用）
+    function moveDocToGroup(docId, targetGroupId)
+    {
+        const target = groupById(targetGroupId);
+        if(! target || ! docs.has(docId))
+        {
+            return;
+        }
+
+        const source = groupOf(docId);
+        if(source === target)
+        {
+            activate(docId, target.id);
+            return;
+        }
+
+        if(source)
+        {
+            removeFromGroup(source, docId);
+        }
+
+        if(target.openIds.indexOf(docId) < 0)
+        {
+            target.openIds.push(docId);
+        }
+
+        activate(docId, target.id);
+
+        ///源组被移空后按规则收尾（副组合并 / 主组回到欢迎页）
+        if(source && source.openIds.length === 0)
+        {
+            handleEmptyGroup(source);
+        }
+
+        notifyStateChanged();
+    }
+
+    function isSplit()
+    {
+        return groups.length > 1;
+    }
+
+    ///------------- 工作区状态 -------------
+
+    ///导出各组标签与光标快照，供工作区记忆保存
+    function getState()
+    {
+        const focused = activeGroup();
+
+        const groupStates = groups.map((group) =>
+        {
+            const tabs = [];
+            let activePath = '';
+
+            group.openIds.forEach((id) =>
+            {
+                const doc = docs.get(id);
+                ///图片标签不参与工作区恢复
+                if(! doc || ! doc.path || ! doc.model)
+                {
+                    return;
+                }
+
+                let position = group.cursors.get(id) || null;
+                if(group === focused && group.activeId === id)
+                {
+                    position = group.editor.getPosition() || position;
+                }
+
+                tabs.push({
+                    path: doc.path,
+                    line: position ? position.lineNumber : 1,
+                    column: position ? position.column : 1,
+                });
+
+                if(group.activeId === id)
+                {
+                    activePath = doc.path;
+                }
+            });
+
+            return { tabs, active: activePath };
+        });
+
+        const focusedIndex = Math.max(0, groups.indexOf(focused));
+        const focusedState = groupStates[focusedIndex] || { tabs: [], active: '' };
+
+        return {
+            ///顶层字段沿用旧协议，取活动组，兼容未升级的宿主
+            tabs: focusedState.tabs,
+            active: focusedState.active,
+            groups: groupStates,
+            layout: groups.length > 1 ? splitDirection : null,
+            activeGroup: focusedIndex,
+        };
+    }
+
+    ///恢复单个编辑组的标签
+    async function restoreGroup(group, groupState)
+    {
+        const tabs = (groupState && groupState.tabs) || [];
+        const targetRel = (groupState && groupState.active) || '';
         let targetId = null;
+
+        for(const tab of tabs)
+        {
+            if(! tab || ! tab.relPath)
+            {
+                continue;
+            }
+
+            try
+            {
+                const file = await hostApi.read(tab.relPath);
+                const doc = openFile(file, group.id);
+                const line = Number(tab.line) || 1;
+                const column = Number(tab.column) || 1;
+
+                if(line > 1 || column > 1)
+                {
+                    doc.restorePosition = { line, column };
+                }
+
+                if(tab.relPath === targetRel)
+                {
+                    targetId = doc.id;
+                }
+            }
+            catch(error)
+            {
+                ///单个文件恢复失败不影响其余标签
+                warn(error);
+            }
+        }
+
+        if(targetId)
+        {
+            activate(targetId, group.id);
+        }
+    }
+
+    ///恢复完成后清理没有恢复出任何标签的副组
+    function pruneRestore()
+    {
+        if(groups.length < 2)
+        {
+            return;
+        }
+
+        const secondary = groups[1];
+        if(secondary.openIds.length === 0)
+        {
+            removeGroup(secondary);
+        }
+    }
+
+    ///按工作区记忆恢复标签；优先使用分组信息，旧数据退回单组
+    async function restoreState(state)
+    {
+        const groupStates = Array.isArray(state && state.groups) && state.groups.length > 0
+            ? state.groups
+            : [{ tabs: (state && state.tabs) || [], active: (state && state.active) || '' }];
+
+        const hasTabs = groupStates.some((item) => item && Array.isArray(item.tabs) && item.tabs.length > 0);
+        if(!hasTabs)
+        {
+            return;
+        }
 
         restoring = true;
 
         try
         {
-            for(const tab of tabs)
+            if(groupStates.length > 1 && groups.length < 2)
             {
-                if(! tab || ! tab.relPath)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    const file = await hostApi.read(tab.relPath);
-                    const doc = openFile(file);
-                    const line = Number(tab.line) || 1;
-                    const column = Number(tab.column) || 1;
-
-                    if(line > 1 || column > 1)
-                    {
-                        doc.restorePosition = { line, column };
-                    }
-
-                    if(tab.relPath === targetRel)
-                    {
-                        targetId = doc.id;
-                    }
-                }
-                catch(error)
-                {
-                    ///单个文件恢复失败不影响其余标签
-                    warn(error);
-                }
+                splitEditor(state.layout || 'right', null, primaryGroup().id);
             }
 
-            if(targetId && targetId !== activeId)
+            for(let i = 0; i < groupStates.length && i < groups.length; ++i)
             {
-                activate(targetId);
+                await restoreGroup(groups[i], groupStates[i]);
             }
 
-            closeBlankTab();
+            const index = Math.max(0, Math.min(Number(state.activeGroup) || 0, groups.length - 1));
+            const focus = groups[index];
+            if(focus && focus.activeId)
+            {
+                activate(focus.activeId, focus.id);
+            }
+
+            await pruneRestore();
         }
         finally
         {
@@ -1036,36 +1813,24 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         notifyStateChanged();
     }
 
-    ///恢复完成后清掉启动时的空白标签，避免多一个空标签
-    function closeBlankTab()
-    {
-        if(docs.size <= 1)
-        {
-            return;
-        }
-
-        const blank = Array.from(docs.values()).find(
-            (doc) => ! doc.path && doc.model && ! doc.dirty && ! doc.model.getValue(),
-        );
-
-        if(blank)
-        {
-            close(blank.id).catch(warn);
-        }
-    }
-
     ///搜索结果跳转：打开文档并定位到指定行列
-    function reveal(doc, line, column, keyword)
+    function reveal(doc, line, column, keyword, groupId)
     {
         if(! doc)
         {
             return;
         }
 
-        activate(doc.id);
+        const group = groupById(groupId) || activeGroup();
+        if(! group)
+        {
+            return;
+        }
+
+        activate(doc.id, group.id);
 
         ///图片没有行列可定位
-        if(! doc.model)
+        if(! doc.model || doc.model.isDisposed())
         {
             return;
         }
@@ -1073,9 +1838,9 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         const targetLine = Math.max(1, Number(line) || 1);
         const targetColumn = Math.max(1, Number(column) || 1);
 
-        editor.setPosition({ lineNumber: targetLine, column: targetColumn });
-        editor.revealLineInCenter(targetLine);
-        editor.focus();
+        group.editor.setPosition({ lineNumber: targetLine, column: targetColumn });
+        group.editor.revealLineInCenter(targetLine);
+        group.editor.focus();
 
         ///命中高亮：标出文件内所有匹配（不只当前跳转的这一处），与 VS Code 行为一致
         if(doc.matchDecorations)
@@ -1091,7 +1856,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             const matches = doc.model.findMatches(word, false, false, false, null, false, 2000);
             if(matches.length > 0)
             {
-                doc.matchDecorations = editor.createDecorationsCollection(
+                doc.matchDecorations = group.editor.createDecorationsCollection(
                     matches.map((match) => ({
                         range: match.range,
                         options: { inlineClassName: 'search-match-mark' },
@@ -1107,39 +1872,66 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         stateListener = listener;
     }
 
-    ///光标移动做少量合并，避免高频请求
-    let cursorTimer = null;
-    editor.onDidChangeCursorPosition((event) =>
+    ///注册内容变化监听（Markdown 预览用）
+    function onDidChangeContent(listener)
     {
-        if(cursorTimer !== null)
+        contentListener = listener;
+    }
+
+    ///注册活动文件变化监听（Markdown 预览 / 符号面板用）
+    function onDidChangeActiveDoc(listener)
+    {
+        activeDocListener = listener;
+    }
+
+    ///------------- 光标与定义跳转 -------------
+
+    ///光标移动做少量合并，避免高频请求
+    const cursorTimers = new Map();
+
+    function handleCursor(group, event)
+    {
+        const doc = docs.get(group.activeId);
+        if(doc)
         {
-            clearTimeout(cursorTimer);
+            group.cursors.set(doc.id, event.position);
         }
 
-        cursorTimer = setTimeout(() =>
+        const previous = cursorTimers.get(group.id);
+        if(previous)
         {
-            cursorTimer = null;
+            clearTimeout(previous);
+        }
+
+        cursorTimers.set(group.id, setTimeout(() =>
+        {
+            cursorTimers.delete(group.id);
 
             ///图片标签没有 Model，跳过光标同步
-            if(! editor.getModel())
+            if(! group.editor.getModel())
             {
                 return;
             }
 
-            hostApi.cursor(event.position.lineNumber, event.position.column).catch(() =>
+            if(group.id === activeGroupId)
             {
-                ///光标同步失败不影响编辑
-            });
+                hostApi.cursor(event.position.lineNumber, event.position.column).catch(() =>
+                {
+                    ///光标同步失败不影响编辑
+                });
+            }
+
             notifyStateChanged();
-        }, 40);
-    });
+        }, 40));
+    }
 
     ///F12 / Ctrl+点击：向 LSP 请求定义，目标文件未打开时由宿主读取后打开
-    async function goToDefinition()
+    async function goToDefinition(groupId)
     {
-        const doc = activeDoc();
-        const position = editor.getPosition();
-        if(! doc || ! doc.model || ! lsp || ! position)
+        const group = groupById(groupId) || activeGroup();
+        const doc = activeDoc(group && group.id);
+        const position = group ? group.editor.getPosition() : null;
+        if(! group || ! doc || ! doc.model || ! lsp || ! position)
         {
             return;
         }
@@ -1177,7 +1969,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
 
             try
             {
-                target = openFile(await hostApi.readPath(path));
+                target = openFile(await hostApi.readPath(path), group.id);
             }
             catch(error)
             {
@@ -1197,18 +1989,19 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             forwardStack.length = 0;
         }
 
-        reveal(target, targetLine, targetColumn);
+        reveal(target, targetLine, targetColumn, undefined, group.id);
     }
 
     ///------------- 导航历史：Alt+←/→ 在 Ctrl+点击 / F12 跳转之间前后移动 -------------
     const backStack = [];
     const forwardStack = [];
 
-    function currentLocation()
+    function currentLocation(groupId)
     {
-        const doc = activeDoc();
-        const position = editor.getPosition();
-        if(! doc || ! doc.model || ! position)
+        const group = groupById(groupId) || activeGroup();
+        const doc = activeDoc(group && group.id);
+        const position = group ? group.editor.getPosition() : null;
+        if(! group || ! doc || ! doc.model || ! position)
         {
             return null;
         }
@@ -1217,7 +2010,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
     }
 
     ///后退：回到上一次跳转前的位置
-    function goBack()
+    function goBack(groupId)
     {
         while(backStack.length > 0)
         {
@@ -1229,19 +2022,19 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
                 continue;
             }
 
-            const current = currentLocation();
+            const current = currentLocation(groupId);
             if(current)
             {
                 forwardStack.push(current);
             }
 
-            reveal(docs.get(entry.id), entry.line, entry.column);
+            reveal(docs.get(entry.id), entry.line, entry.column, undefined, groupId);
             return;
         }
     }
 
     ///前进：回到后退前的位置
-    function goForward()
+    function goForward(groupId)
     {
         while(forwardStack.length > 0)
         {
@@ -1252,22 +2045,23 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
                 continue;
             }
 
-            const current = currentLocation();
+            const current = currentLocation(groupId);
             if(current)
             {
                 backStack.push(current);
             }
 
-            reveal(docs.get(entry.id), entry.line, entry.column);
+            reveal(docs.get(entry.id), entry.line, entry.column, undefined, groupId);
             return;
         }
     }
 
     ///Shift+Alt+F：请求 LSP 格式化并直接应用到当前模型
-    async function formatDocument()
+    async function formatDocument(groupId)
     {
-        const doc = activeDoc();
-        if(! doc || ! doc.model || ! lsp || doc.model.isDisposed())
+        const group = groupById(groupId) || activeGroup();
+        const doc = activeDoc(group && group.id);
+        if(! group || ! doc || ! doc.model || ! lsp || doc.model.isDisposed())
         {
             return;
         }
@@ -1286,18 +2080,24 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             return;
         }
 
-        editor.pushUndoStop();
-        editor.executeEdits('lua.format', edits.map((edit) => ({
+        group.editor.pushUndoStop();
+        group.editor.executeEdits('lua.format', edits.map((edit) => ({
             range: lsp.toMonacoRange(edit.range),
             text: edit.newText || '',
         })));
-        editor.pushUndoStop();
+        group.editor.pushUndoStop();
     }
 
     ///F2：调用 Monaco 原生重命名；Lua 的编辑范围由 LSP 计算，可跨文件替换
-    async function renameSymbol()
+    async function renameSymbol(groupId)
     {
-        const action = editor.getAction('editor.action.rename');
+        const group = groupById(groupId) || activeGroup();
+        if(! group)
+        {
+            return;
+        }
+
+        const action = group.editor.getAction('editor.action.rename');
         if(! action)
         {
             warn('当前文件不支持重命名');
@@ -1307,43 +2107,45 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         await action.run();
     }
 
-    ///编辑器动作集中在一张表里，便于查看与扩展
+    ///------------- 编辑器动作 -------------
+
+    ///编辑器动作集中在一张表里，便于查看与扩展；每个编辑组都注册一份
     const actions = [
         {
             id: 'editor.open',
             label: '打开',
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyO],
-            run: open,
+            run: (group) => open(group ? group.id : undefined),
         },
         {
             id: 'editor.save',
             label: '保存',
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
-            run: save,
+            run: (group) => save(group ? group.id : undefined),
         },
         {
             id: 'editor.saveAs',
             label: '另存为',
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyS],
-            run: saveAs,
+            run: (group) => saveAs(group ? group.id : undefined),
         },
         {
             id: 'editor.close',
             label: '关闭标签',
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW],
-            run: () => close(activeId),
+            run: (group) => close(group ? group.activeId : null, group ? group.id : undefined),
         },
         {
             id: 'editor.goToDefinition',
             label: '转到定义',
             keybindings: [monaco.KeyCode.F12],
-            run: goToDefinition,
+            run: (group) => goToDefinition(group ? group.id : undefined),
         },
         {
             id: 'editor.renameSymbol',
             label: '重命名符号',
             keybindings: [monaco.KeyCode.F2],
-            run: renameSymbol,
+            run: (group) => renameSymbol(group ? group.id : undefined),
         },
         {
             id: 'lua.reloadApi',
@@ -1354,113 +2156,210 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             id: 'editor.goBack',
             label: '后退',
             keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow],
-            run: async () =>
-            {
-                goBack();
-            },
+            run: (group) => goBack(group ? group.id : undefined),
         },
         {
             id: 'editor.goForward',
             label: '前进',
             keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.RightArrow],
-            run: async () =>
-            {
-                goForward();
-            },
+            run: (group) => goForward(group ? group.id : undefined),
         },
         {
             id: 'editor.formatDocument',
             label: '格式化文档',
             keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF],
-            run: formatDocument,
+            run: (group) => formatDocument(group ? group.id : undefined),
+        },
+        {
+            id: 'editor.splitLeft',
+            label: '在左侧拆分编辑器',
+            contextMenuGroupId: '9_split',
+            contextMenuOrder: 1,
+            run: (group) => splitEditor('left', group ? group.activeId : null, group ? group.id : undefined),
+        },
+        {
+            id: 'editor.splitRight',
+            label: '在右侧拆分编辑器',
+            contextMenuGroupId: '9_split',
+            contextMenuOrder: 2,
+            run: (group) => splitEditor('right', group ? group.activeId : null, group ? group.id : undefined),
+        },
+        {
+            id: 'editor.splitUp',
+            label: '在上方拆分编辑器',
+            contextMenuGroupId: '9_split',
+            contextMenuOrder: 3,
+            run: (group) => splitEditor('up', group ? group.activeId : null, group ? group.id : undefined),
+        },
+        {
+            id: 'editor.splitDown',
+            label: '在下方拆分编辑器',
+            contextMenuGroupId: '9_split',
+            contextMenuOrder: 4,
+            run: (group) => splitEditor('down', group ? group.activeId : null, group ? group.id : undefined),
         },
     ];
 
-    actions.forEach(({ id, label, keybindings, run }) =>
+    function registerActions(group)
     {
-        editor.addAction({
-            id,
-            label,
-            keybindings,
-            run: () =>
-            {
-                run().catch(warn);
-            },
+        actions.forEach(({ id, label, keybindings, contextMenuGroupId, contextMenuOrder, run }) =>
+        {
+            group.disposables.push(group.editor.addAction({
+                id,
+                label,
+                keybindings,
+                contextMenuGroupId,
+                contextMenuOrder,
+                run: () =>
+                {
+                    try
+                    {
+                        const result = run(group);
+                        if(result && typeof result.catch === 'function')
+                        {
+                            result.catch(warn);
+                        }
+                    }
+                    catch(error)
+                    {
+                        warn(error);
+                    }
+                },
+            }));
         });
-    });
+    }
 
     ///Ctrl+点击跳转定义：按下只记录位置，等松开再跳转
     ///如果在 mousedown 时就切模型，鼠标还没松开，后续抬起会被当成拖拽选中一大段文本
-    let ctrlClick = null;
-
-    editor.onMouseDown((event) =>
+    function wireCtrlClick(group)
     {
-        if(! (event.event.ctrlKey || event.event.metaKey) || ! event.target.position)
+        let ctrlClick = null;
+
+        group.disposables.push(group.editor.onMouseDown((event) =>
         {
+            if(! (event.event.ctrlKey || event.event.metaKey) || ! event.target.position)
+            {
+                ctrlClick = null;
+                return;
+            }
+
+            ctrlClick = event.target.position;
+            event.event.preventDefault();
+        }));
+
+        group.disposables.push(group.editor.onMouseUp((event) =>
+        {
+            const pending = ctrlClick;
             ctrlClick = null;
-            return;
-        }
 
-        ctrlClick = event.target.position;
-        event.event.preventDefault();
-    });
+            ///拖动过（松开位置和按下位置不同）视为普通选择，不跳转
+            const position = event.target.position;
+            if(! pending || ! position
+                || position.lineNumber !== pending.lineNumber
+                || position.column !== pending.column)
+            {
+                return;
+            }
 
-    editor.onMouseUp((event) =>
+            group.editor.setPosition(position);
+            goToDefinition(group.id).catch(warn);
+        }));
+    }
+
+    ///------------- 编辑组装配 -------------
+
+    ///创建一个编辑组记录：独立编辑器 + 独立标签栏/面包屑/预览层
+    function setupGroup(element, refs)
     {
-        const pending = ctrlClick;
-        ctrlClick = null;
+        const group = {
+            id: `group-${++groupSeq}`,
+            element,
+            hostEl: refs.hostEl,
+            previewEl: refs.previewEl || null,
+            openIds: [],
+            activeId: null,
+            ///欢迎标签是否被手动关闭（关闭后空组不再显示欢迎页）
+            welcomeDismissed: false,
+            viewStates: new Map(),
+            cursors: new Map(),
+            disposables: [],
+        };
 
-        ///拖动过（松开位置和按下位置不同）视为普通选择，不跳转
-        const position = event.target.position;
-        if(! pending || ! position
-            || position.lineNumber !== pending.lineNumber
-            || position.column !== pending.column)
-        {
-            return;
-        }
+        element.classList.add('editor-group');
+        group.editor = createMonacoEditor(monaco, refs.hostEl);
+        attachViews(group);
 
-        editor.setPosition(position);
-        goToDefinition().catch(warn);
-    });
+        ///组内任意位置按下即成为活动组：空组只有欢迎页、没有编辑器焦点，
+        ///否则先把焦点放到右侧分屏后点击工程树文件，仍会打开在之前的组
+        element.addEventListener('mousedown', () => setActiveGroup(group));
 
-    ///启动时给一个空白标签，保证随时可编辑
-    openFile({ path: '', content: '' });
-    updateTitle();
+        group.tabBar = createTabBar(refs.tabBarEl, {
+            groupId: group.id,
+            resolvePath: resolveTabPath,
+            onActivate: (id) =>
+            {
+                if(id === WELCOME_TAB_ID)
+                {
+                    focusWelcome(group);
+                    return;
+                }
 
-    ///所有标签的展示信息（含图片/二进制提示标签），供编辑器切换器使用
-    function listTabs()
-    {
-        const tabs = [];
-        docs.forEach((doc) =>
-        {
-            tabs.push({
-                id: doc.id,
-                name: doc.name,
-                path: doc.path,
-                dirty: doc.dirty,
-            });
+                activate(id, group.id);
+            },
+            onClose: (id) =>
+            {
+                if(id === WELCOME_TAB_ID)
+                {
+                    dismissWelcome(group);
+                    return;
+                }
+
+                close(id, group.id).catch(warn);
+            },
+            onCloseOthers: (id) => closeOthers(id, group.id).catch(warn),
+            onCloseAll: () => closeAll(group.id).catch(warn),
+            onSplit: (direction, id) => splitEditor(direction, id, group.id),
+            onMoveTab: (id, targetGroupId) => moveDocToGroup(id, targetGroupId),
         });
-        return { tabs, active: activeId };
-    }
 
-    ///上一个/下一个编辑器：按标签创建顺序循环切换（Ctrl+PageUp/PageDown 使用）
-    function stepTab(step)
-    {
-        const ids = Array.from(docs.keys());
-        if(ids.length < 2)
+        group.breadcrumb = createBreadcrumb(refs.breadcrumbEl, {
+            onOpenFile: (relPath) => openByRelPath(relPath, group.id).catch(warn),
+        });
+        group.breadcrumb.setProject(projectRoot);
+
+        ///编辑器获得焦点即视为该组成为活动组
+        group.disposables.push(group.editor.onDidFocusEditorText(() =>
         {
-            return;
-        }
+            const previous = activeGroupId;
+            setActiveGroup(group);
 
-        const index = ids.indexOf(activeId);
-        const next = ids[(index + step + ids.length) % ids.length];
-        activate(next);
+            if(previous !== group.id)
+            {
+                const doc = docs.get(group.activeId);
+                if(doc)
+                {
+                    updateTitle();
+                    syncHost(doc);
+                }
+                updateBreadcrumb(group);
+            }
+        }));
+
+        group.disposables.push(group.editor.onDidChangeCursorPosition((event) => handleCursor(group, event)));
+
+        registerActions(group);
+        wireCtrlClick(group);
+
+        return group;
     }
 
-    ///当前活动文档的只读快照（供 Markdown 预览等旁路视图使用）
-    function getActiveDocument()
+    ///------------- 对外接口 -------------
+
+    ///导出当前活动文档快照（供 Markdown 预览等旁路视图使用）
+    function getActiveDocument(groupId)
     {
-        const doc = docs.get(activeId);
+        const group = groupById(groupId) || activeGroup();
+        const doc = group ? docs.get(group.activeId) : null;
         if(! doc)
         {
             return null;
@@ -1511,7 +2410,6 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             eol: source.eol,
             mtime: source.mtime,
             model: null,
-            viewState: null,
             savedVersionId: 0,
             dirty: false,
             applying: false,
@@ -1523,10 +2421,11 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
     }
 
     ///打开（或切回）当前 Markdown 文件的预览标签；非 Markdown 返回 false
-    function openPreview()
+    function openPreview(groupId)
     {
-        const doc = activeDoc();
-        if(! doc)
+        const group = groupById(groupId) || activeGroup();
+        const doc = activeDoc(group && group.id);
+        if(! group || ! doc)
         {
             return false;
         }
@@ -1536,7 +2435,7 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         {
             if(docs.has(doc.sourceId))
             {
-                activate(doc.sourceId);
+                activate(doc.sourceId, group.id);
             }
             return true;
         }
@@ -1552,13 +2451,104 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
             createPreviewDoc(doc);
         }
 
-        activate(id);
+        activate(id, group.id);
         return true;
     }
 
+    ///所有标签的展示信息（含图片/二进制提示标签），供编辑器切换器使用
+    function listTabs()
+    {
+        const tabs = [];
+        docs.forEach((doc) =>
+        {
+            tabs.push({
+                id: doc.id,
+                name: doc.name,
+                path: doc.path,
+                dirty: doc.dirty,
+            });
+        });
+
+        const group = activeGroup();
+        return { tabs, active: group ? group.activeId : null };
+    }
+
+    ///上一个/下一个编辑器：在活动组的标签顺序里循环切换
+    function stepTab(step)
+    {
+        const group = activeGroup();
+        const ids = group ? group.openIds.slice() : [];
+        if(ids.length < 2)
+        {
+            return;
+        }
+
+        const index = ids.indexOf(group.activeId);
+        const next = ids[(index + step + ids.length) % ids.length];
+        activate(next, group.id);
+    }
+
+    ///把工程根同步给所有编辑组的面包屑
+    function setProject(root)
+    {
+        projectRoot = root || '';
+        groups.forEach((group) =>
+        {
+            group.breadcrumb.setProject(projectRoot);
+            updateBreadcrumb(group);
+        });
+    }
+
+    ///供 Markdown 预览遍历各编辑组的预览容器
+    function listGroups()
+    {
+        return groups.map((group) => ({
+            id: group.id,
+            isActive: group.id === activeGroupId,
+            previewEl: group.previewEl,
+        }));
+    }
+
+    function layout()
+    {
+        layoutAll();
+    }
+
+    function focusActive()
+    {
+        const group = activeGroup();
+        if(group)
+        {
+            group.editor.focus();
+        }
+    }
+
+    ///启动时建立主编辑组，空工作区显示欢迎页
+    if(primaryRefs)
+    {
+        const primary = setupGroup(primaryRefs.element, {
+            tabBarEl: primaryRefs.tabBarEl,
+            breadcrumbEl: primaryRefs.breadcrumbEl,
+            hostEl: primaryRefs.hostEl,
+            previewEl: primaryRefs.previewEl,
+        });
+        groups.push(primary);
+        activeGroupId = primary.id;
+        updateGroupActiveClass();
+        applyLayout();
+        renderTabs(primary);
+        updateTitle();
+    }
+
     return {
-        editor,
+        ///兼容旧调用：活动组的 Monaco 编辑器
+        get editor()
+        {
+            const group = activeGroup();
+            return group ? group.editor : null;
+        },
         setLsp,
+        setProject,
         open,
         openByRelPath,
         openPath,
@@ -1585,5 +2575,16 @@ export function createEditorSession(monaco, container, tabBar, { onDocOpened = n
         restoreState,
         reveal,
         onStateChanged,
+        onDidChangeContent,
+        onDidChangeActiveDoc,
+        splitEditor,
+        unsplit,
+        moveDocToGroup,
+        isSplit,
+        listGroups,
+        layout,
+        focus: focusActive,
+        getActiveEditor: () => (activeGroup() ? activeGroup().editor : null),
+        getSupportedActions: () => (activeGroup() ? activeGroup().editor.getSupportedActions() : []),
     };
 }

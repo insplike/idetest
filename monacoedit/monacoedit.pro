@@ -70,6 +70,13 @@ win32 {
     QMAKE_CXXFLAGS += /utf-8
     # SHFileOperationW：删除到回收站
     LIBS += -lshell32
+    # GetFileVersionInfoW / VerQueryValueW：读取 libcef.dll 版本资源
+    LIBS += -lversion
+    # exe 图标（资源管理器/任务栏显示）
+    RC_FILE = app.rc
 }
+
+# 图标文件编译进 exe 资源，main.cpp 里通过 :/icon.ico 设置窗口图标
+RESOURCES += resources.qrc
 
 # 运行时依赖（Qt / CEF / web）的部署见项目根目录 deploy.cmd

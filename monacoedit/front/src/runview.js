@@ -3,7 +3,7 @@ import { request } from './host.js';
 
 const STORAGE_KEY = 'monacoedit.launchConfig';
 
-///新建 launch.json 时写入的模板：默认按 xhqlua 解释器生成，可直接改 interpreter/args
+///新建 launch.json 时写入的模板：默认使用打包在应用目录内的 xhqlua 解释器，可直接改 interpreter/args
 export const LAUNCH_TEMPLATE = `{
     "version": "0.2.0",
     "configurations": [
@@ -12,7 +12,7 @@ export const LAUNCH_TEMPLATE = `{
             "type": "lua",
             "request": "launch",
             "program": "\${file}",
-            "interpreter": "C:/xhqluatide/interpreters/xhqlua/xhqlua.exe",
+            "interpreter": "\${appDir}/interpreters/xhqlua/xhqlua.exe",
             "args": ["-e"],
             "cwd": "\${workspaceFolder}"
         }

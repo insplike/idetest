@@ -124,6 +124,8 @@ private:
     ///停止正在运行的进程
     void handleRunStop(qint64 queryId, bool persistent);
     void handleReady(qint64 queryId, bool persistent);
+    ///应用与依赖库版本（关于对话框）
+    void handleAppInfo(qint64 queryId, bool persistent);
     void handleEventListen(qint64 queryId, bool persistent);
 
     ///把磁盘内容读入当前状态，不做前端通知

@@ -53,6 +53,8 @@ namespace
         resolved.replace(QStringLiteral("${workspaceFolder}"),
                          QDir::fromNativeSeparators(QFileInfo(projectRoot).absoluteFilePath()));
         resolved.replace(QStringLiteral("${workspaceFolderBasename}"), QFileInfo(projectRoot).fileName());
+        resolved.replace(QStringLiteral("${appDir}"),
+                         QDir::fromNativeSeparators(QCoreApplication::applicationDirPath()));
         return resolved;
     }
 

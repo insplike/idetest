@@ -61,6 +61,16 @@ if exist "%ROOT%script" (
     xcopy /E /I /Y /D "%ROOT%script" "%OUT%\script" >nul || goto :fail
 )
 
+rem 4.8) xhqlua interpreter bundle (Lua run/debug), layout: <exe>/interpreters/xhqlua
+rem      source: %XHQLUA_HOME%, default the installed xhqluatide interpreter dir
+set "XHQ_SRC=%XHQLUA_HOME%"
+if not defined XHQ_SRC set "XHQ_SRC=C:\xhqluatide\interpreters\xhqlua"
+if exist "%XHQ_SRC%\xhqlua.exe" (
+    xcopy /E /I /Y /D "%XHQ_SRC%" "%OUT%\interpreters\xhqlua" >nul || goto :fail
+) else (
+    echo [WARN] xhqlua interpreter not found at %XHQ_SRC%, skip ^(set XHQLUA_HOME^)
+)
+
 rem 5) Qt runtime
 set "WDQ="
 if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" set "WDQ=%QTDIR%\bin\windeployqt.exe"

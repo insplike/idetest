@@ -13,16 +13,16 @@ import { createCompletionApi } from './lsp/completion-api.js';
 import { registerLuaProviders } from './lsp/monaco-providers.js';
 import { createFileTree } from './tree.js';
 import { createSearchPanel } from './search.js';
-import { createTabBar } from './tabs.js';
-import { createBreadcrumb } from './breadcrumb.js';
 import { createEditorsPicker } from './editors-picker.js';
 import { createCommandCenter } from './quickopen.js';
 import { createMenuBar } from './menubar.js';
 import { createMarkdownPreview } from './markdown-preview.js';
 import { createOutputPanel } from './outputpanel.js';
 import { createSymbolPanel } from './symbols.js';
+import { createSettingsPanel, loadTheme } from './settings.js';
 import { createRunView, LAUNCH_TEMPLATE } from './runview.js';
 import { isHostAvailable, listenEvents, request } from './host.js';
+import { alertDetails } from './modal.js';
 
 ///按语言分发 worker：Monaco 内置的 json/css/html/ts 语言服务需要各自的 worker，
 ///统一返回编辑 worker 时，语言服务会因 loadForeignModule 失败报「Unexpected usage」
@@ -59,6 +59,38 @@ function reportError(error)
     console.error(error && error.message ? error.message : error);
 }
 
+///应用配色主题：Monaco 全局主题 + body 标记（供界面层样式适配）
+function applyTheme(theme)
+{
+    monaco.editor.setTheme(theme);
+    document.body.dataset.theme = theme === 'vs' ? 'light' : (theme === 'hc-black' ? 'hc' : 'dark');
+}
+
+///关于对话框：应用版本与 Qt / CEF / Chromium 等依赖库版本
+function showAbout()
+{
+    request('app.info')
+        .then((info) =>
+        {
+            const unknown = '未知';
+            const name = info.name || 'monacoedit';
+            const version = info.version ? ` ${info.version}` : '';
+
+            alertDetails({
+                title: '关于 monacoedit',
+                details: [
+                    { label: '版本', value: `${name}${version}` },
+                    { label: 'Qt', value: info.qtVersion || unknown },
+                    { label: 'CEF', value: info.cefVersion || unknown },
+                    { label: 'Chromium', value: info.chromiumVersion || unknown },
+                    { label: 'CEF 管理器', value: info.managerVersion || unknown },
+                    { label: '系统', value: info.osVersion || unknown },
+                ],
+            });
+        })
+        .catch(reportError);
+}
+
 ///顶部前端菜单栏 + 其下的工作区（左侧侧栏/中间编辑区）
 const root = document.getElementById('app');
 root.className = 'app-shell';
@@ -81,17 +113,25 @@ root.innerHTML = '<div class="menu-bar" id="menu-bar"></div>'
     + '<path d="M6.6 5.6 10.4 8l-3.8 2.4z" fill="currentColor"/>'
     + '</svg></button>'
     + '<div class="activity-spacer"></div>'
+    + '<button class="activity-btn" type="button" data-panel="settings" aria-label="设置" data-tip="设置">'
+    + '<svg viewBox="0 0 16 16" width="20" height="20" fill="currentColor">'
+    + '<path fill-rule="evenodd" d="M15.24 6.46 A7.4 7.4 0 0 1 15.24 9.54 L13.05 9.26 A5.2 5.2 0 0 1 12.50 10.60 L14.21 12.03 A7.4 7.4 0 0 1 12.03 14.21 L10.68 12.46 A5.2 5.2 0 0 1 9.35 13.02 L9.54 15.24 A7.4 7.4 0 0 1 6.46 15.24 L6.74 13.05 A5.2 5.2 0 0 1 5.40 12.50 L3.97 14.21 A7.4 7.4 0 0 1 1.79 12.03 L3.54 10.68 A5.2 5.2 0 0 1 2.98 9.35 L0.76 9.54 A7.4 7.4 0 0 1 0.76 6.46 L2.95 6.74 A5.2 5.2 0 0 1 3.50 5.40 L1.79 3.97 A7.4 7.4 0 0 1 3.97 1.79 L5.32 3.54 A5.2 5.2 0 0 1 6.65 2.98 L6.46 0.76 A7.4 7.4 0 0 1 9.54 0.76 L9.26 2.95 A5.2 5.2 0 0 1 10.60 3.50 L12.03 1.79 A7.4 7.4 0 0 1 14.21 3.97 L12.46 5.32 A5.2 5.2 0 0 1 13.02 6.65 L15.24 6.46 Z M8 5.6 A2.4 2.4 0 1 0 8 10.4 A2.4 2.4 0 1 0 8 5.6 Z"/>'
+    + '</svg></button>'
     + '<button class="activity-btn activity-collapse" id="sidebar-collapse" type="button" aria-label="隐藏侧栏" data-tip="隐藏侧栏">«</button>'
     + '</div>'
     + '<div class="sidebar-main">'
     + '<div class="sidebar-panel" id="sidebar-tree"></div>'
     + '<div class="sidebar-panel hidden" id="sidebar-search"></div>'
     + '<div class="sidebar-panel hidden" id="sidebar-run"></div>'
+    + '<div class="sidebar-panel hidden" id="sidebar-settings"></div>'
     + '</div>'
     + '</aside>'
     + '<div class="splitter" id="splitter" title="拖拽调整宽度"></div>'
     + '<section class="editor-pane" id="editor-pane">'
     + '<button class="sidebar-reveal" id="sidebar-reveal" type="button" aria-label="显示工程" data-tip="显示工程">»</button>'
+    + '<div class="editor-area">'
+    + '<div class="editor-groups" id="editor-groups">'
+    + '<div class="editor-group" id="editor-group-primary">'
     + '<div class="tab-bar-row">'
     + '<button class="tab-list-btn" id="prev-editor-btn" type="button" aria-label="后退" data-tip="后退 (Alt+←)">'
     + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
@@ -110,8 +150,13 @@ root.innerHTML = '<div class="menu-bar" id="menu-bar"></div>'
     + '</div>'
     + '<div class="breadcrumb" id="breadcrumb"></div>'
     + '<div class="editor-body">'
+    + '<div class="editor-main">'
     + '<div class="editor-host" id="editor-host"></div>'
     + '<div class="markdown-preview" id="markdown-preview" hidden></div>'
+    + '</div>'
+    + '</div>'
+    + '</div>'
+    + '</div>'
     + '<aside class="symbol-panel" id="symbol-panel" hidden></aside>'
     + '</div>'
     + '<section class="output-panel" id="output-panel" hidden></section>'
@@ -129,14 +174,6 @@ const runState = { running: false };
 ///侧栏宽度/隐藏状态挂在 workspace 上，root 现在是外层壳
 const workspaceEl = document.getElementById('workspace');
 
-const tabBar = createTabBar(document.getElementById('tab-bar'), {
-    onActivate: (id) => session.activate(id),
-    onClose: (id) => session.close(id).catch(reportError),
-    onCloseOthers: (id) => session.closeOthers(id).catch(reportError),
-    onCloseAll: () => session.closeAll().catch(reportError),
-    resolvePath: resolveAbsolutePath,
-});
-
 const editorsPicker = createEditorsPicker(document.getElementById('tab-list-btn'), {
     getState: () => session.listTabs(),
     onSelect: (id) => session.activate(id),
@@ -152,12 +189,7 @@ document.getElementById('next-editor-btn').addEventListener('click', () =>
     session.goForward();
 });
 
-const breadcrumb = createBreadcrumb(document.getElementById('breadcrumb'), {
-    ///面包屑里选中文件后按工程相对路径打开
-    onOpenFile: (relPath) => session.openByRelPath(relPath).catch(reportError),
-});
-
-///顶部菜单：文件（含最近工程）/ 视图；原生菜单栏已在宿主侧隐藏
+///顶部菜单：文件（含最近目录）/ 视图；原生菜单栏已在宿主侧隐藏
 createMenuBar(document.getElementById('menu-bar'), {
     onOpenFile: () => session.open().catch(reportError),
     onOpenFolder: () => request('project.openDialog').catch(reportError),
@@ -169,6 +201,9 @@ createMenuBar(document.getElementById('menu-bar'), {
     onToggleMarkdown: () => toggleMarkdownPreview(),
     onToggleSymbols: () => toggleSymbolPanel(),
     isSymbolsVisible: () => symbolPanel.isVisible(),
+    onSplitEditor: () => session.splitEditor('right'),
+    onUnsplit: () => session.unsplit(),
+    isSplit: () => session.isSplit(),
     onRun: () => runCurrentFile(),
     onStop: () => stopRun(),
     onOpenLaunchConfig: () => openLaunchConfig().catch(reportError),
@@ -176,11 +211,41 @@ createMenuBar(document.getElementById('menu-bar'), {
     getRecentFileItems: readRecentFileItems,
     onOpenRecentFile: (path) => session.openPath(path).catch(reportError),
     onClearRecentFiles: clearRecentFiles,
+    onAbout: () => showAbout(),
 });
 
-session = createEditorSession(monaco, document.getElementById('editor-host'), tabBar, {
+session = createEditorSession(monaco, {
+    groupsRoot: document.getElementById('editor-groups'),
+    primary: {
+        element: document.getElementById('editor-group-primary'),
+        tabBarEl: document.getElementById('tab-bar'),
+        breadcrumbEl: document.getElementById('breadcrumb'),
+        hostEl: document.getElementById('editor-host'),
+        previewEl: document.getElementById('markdown-preview'),
+    },
     onDocOpened: recordRecentFile,
+    resolvePath: resolveAbsolutePath,
+    ///欢迎页快捷入口
+    onWelcomeAction: (action, groupId) =>
+    {
+        if(action === 'openFile')
+        {
+            ///在欢迎页所属的编辑组里打开文件
+            session.open(groupId).catch(reportError);
+        }
+        else if(action === 'openFolder')
+        {
+            request('project.openDialog').catch(reportError);
+        }
+        else if(action === 'search')
+        {
+            switchSidebarPanel('search');
+        }
+    },
 });
+
+///主题：先应用本地保存的配色主题，之后新建的编辑组也沿用
+applyTheme(loadTheme());
 
 ///进程内 Lua LSP：补全/悬停/签名/诊断 + 前端动态补全注册
 const lspClient = createLspClient(monaco);
@@ -190,8 +255,8 @@ session.setLsp(lspClient);
 window.registerCompletionApi = (owner, items) => completionApi.register(owner, items);
 window.removeCompletionApi = (owner) => completionApi.remove(owner);
 
-///Markdown 预览：预览标签激活时把渲染结果覆盖到编辑区
-createMarkdownPreview(document.getElementById('markdown-preview'), session);
+///Markdown 预览：每个编辑组各自维护预览层
+createMarkdownPreview(session);
 
 ///输出面板：宿主日志通过 log.append 事件进入，视图菜单负责显隐
 const outputPanel = createOutputPanel(document.getElementById('output-panel'));
@@ -326,11 +391,13 @@ runButton.addEventListener('click', () =>
     }
 });
 
-///右侧符号面板：常驻展示当前文档符号，视图菜单负责显隐
+///右侧符号面板：常驻展示当前活动组的文档符号，视图菜单负责显隐
 const symbolPanel = createSymbolPanel(document.getElementById('symbol-panel'), {
-    editor: session.editor,
+    getEditor: () => session.getActiveEditor(),
     fetchSymbols: (model) => lspClient.documentSymbol(model),
-    onLayout: () => session.editor.layout(),
+    onDidChangeModel: (listener) => session.onDidChangeActiveDoc(listener),
+    onDidChangeContent: (listener) => session.onDidChangeContent(listener),
+    onLayout: () => session.layout(),
     onClose: () => symbolPanel.setVisible(false),
 });
 
@@ -354,6 +421,12 @@ const activityBar = document.getElementById('activity-bar');
 const treePanel = document.getElementById('sidebar-tree');
 const searchPanel = document.getElementById('sidebar-search');
 const runPanel = document.getElementById('sidebar-run');
+const settingsPane = document.getElementById('sidebar-settings');
+
+///设置面板：主题设置切换立即生效
+createSettingsPanel(settingsPane, {
+    onChange: (theme) => applyTheme(theme),
+});
 
 ///------------- 侧栏显隐与宽度 -------------
 
@@ -372,7 +445,7 @@ workspaceEl.style.setProperty('--sidebar-width', `${sidebarWidth}px`);
 function toggleSidebar(visible)
 {
     workspaceEl.classList.toggle('sidebar-hidden', ! visible);
-    session.editor.layout();
+    session.layout();
     scheduleWorkspaceSave();
 }
 
@@ -441,7 +514,7 @@ document.addEventListener('mousemove', (event) =>
         layoutFrame = requestAnimationFrame(() =>
         {
             layoutFrame = 0;
-            session.editor.layout();
+            session.layout();
         });
     }
 });
@@ -455,7 +528,7 @@ document.addEventListener('mouseup', () =>
 
     dragging = false;
     document.body.classList.remove('resizing');
-    session.editor.layout();
+    session.layout();
 });
 
 ///------------- 工程面板 / 搜索面板 -------------
@@ -480,8 +553,8 @@ const search = createSearchPanel(searchPanel, {
 const commandCenter = createCommandCenter({
     host: document.getElementById('menu-bar'),
     onOpenFile: (relPath) => session.openByRelPath(relPath),
-    getCommands: () => session.editor.getSupportedActions(),
-    focusEditor: () => session.editor.focus(),
+    getCommands: () => session.getSupportedActions(),
+    focusEditor: () => session.focus(),
     resolvePath: resolveAbsolutePath,
     getRecentFiles: readRecentFiles,
 });
@@ -496,6 +569,7 @@ function switchSidebarPanel(panel)
     treePanel.classList.toggle('hidden', panel !== 'tree');
     searchPanel.classList.toggle('hidden', panel !== 'search');
     runPanel.classList.toggle('hidden', panel !== 'run');
+    settingsPane.classList.toggle('hidden', panel !== 'settings');
 
     ///侧栏被隐藏时点击图标，顺便把侧栏显示出来
     if(workspaceEl.classList.contains('sidebar-hidden'))
@@ -547,11 +621,31 @@ document.addEventListener('keydown', (event) =>
             session.nextTab();
         }
     }
+    ///Ctrl+O 打开文件
+    else if(event.key.toLowerCase() === 'o')
+    {
+        event.preventDefault();
+        session.open().catch(reportError);
+    }
     ///Ctrl+P 快速打开文件：浏览器默认为打印，必须拦掉
     else if(event.key.toLowerCase() === 'p')
     {
         event.preventDefault();
         commandCenter.openFiles();
+    }
+    ///Ctrl+\ 拆分编辑器（已拆分时合并回单组）
+    else if(event.key === '\\')
+    {
+        event.preventDefault();
+
+        if(session.isSplit())
+        {
+            session.unsplit();
+        }
+        else
+        {
+            session.splitEditor('right');
+        }
     }
 }, true);
 
@@ -668,6 +762,9 @@ function scheduleWorkspaceSave()
             version: 1,
             tabs: state.tabs,
             active: state.active,
+            groups: state.groups,
+            layout: state.layout,
+            activeGroup: state.activeGroup,
             sidebar: getSidebarState(),
         }).catch(() =>
         {
@@ -680,9 +777,8 @@ session.onStateChanged(() =>
 {
     scheduleWorkspaceSave();
 
-    ///切换标签/文件后同步面包屑路径与运行视图的当前文件
+    ///切换标签/文件后同步运行视图的当前文件
     const state = session.getState();
-    breadcrumb.setPath(state.active || '');
     runView.setCurrentFile(resolveAbsolutePath(state.active || ''));
 });
 
@@ -808,7 +904,7 @@ function applyProject(project)
     if(! project || ! project.root)
     {
         appliedRoot = '';
-        breadcrumb.setProject('');
+        session.setProject('');
         tree.setProject(null);
         search.clear();
         return;
@@ -820,7 +916,10 @@ function applyProject(project)
     const workspace = project.workspace || {};
     applySidebarState(workspace.sidebar);
 
-    if(workspace.tabs && workspace.tabs.length > 0 && project.root !== appliedRoot)
+    const hasWorkspace = (Array.isArray(workspace.groups) && workspace.groups.length > 0)
+        || (Array.isArray(workspace.tabs) && workspace.tabs.length > 0);
+
+    if(hasWorkspace && project.root !== appliedRoot)
     {
         session.restoreState(workspace)
             .then(() =>
@@ -833,11 +932,7 @@ function applyProject(project)
     }
 
     appliedRoot = project.root;
-    breadcrumb.setProject(appliedRoot);
-
-    ///工程刚打开时标签可能还没恢复完，用当前状态补一次路径
-    const state = session.getState();
-    breadcrumb.setPath(state.active || '');
+    session.setProject(appliedRoot);
 }
 
 ///------------- 宿主通信 -------------

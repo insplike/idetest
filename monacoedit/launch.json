@@ -1,0 +1,14 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "运行当前文件 (xhqlua)",
+            "type": "lua",
+            "request": "launch",
+            "program": "${file}",
+            "interpreter": "${appDir}/interpreters/xhqlua/xhqlua.exe",
+            "args": ["-e"],
+            "cwd": "${workspaceFolder}"
+        }
+    ]
+}

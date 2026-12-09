@@ -1,43 +1,57 @@
-///Markdown 预览：预览标签激活时，用渲染结果覆盖编辑区显示
+///Markdown 预览：每个编辑组各自维护预览层，预览标签激活时用渲染结果覆盖该组编辑区
 import { marked } from 'marked';
 
-export function createMarkdownPreview(container, session)
+export function createMarkdownPreview(session)
 {
-    let lastDocId = null;
+    ///每个预览容器记住当前文档，切换文件时回到顶部
+    const lastDocIds = new Map();
     let timer = 0;
 
-    ///切换标签（模型变化）与编辑内容都会触发刷新，做防抖避免连续输入时频繁重排
-    session.editor.onDidChangeModel(() => render());
-    session.editor.onDidChangeModelContent(() => schedule());
+    ///切换活动文件与编辑内容都会触发刷新，做防抖避免连续输入时频繁重排
+    session.onDidChangeActiveDoc(() => renderAll());
+    session.onDidChangeContent(() => schedule());
 
     function schedule()
     {
         clearTimeout(timer);
-        timer = setTimeout(render, 150);
+        timer = setTimeout(renderAll, 150);
     }
 
-    function render()
+    function renderGroup(group)
     {
-        const doc = session.getActiveDocument();
+        const container = group.previewEl;
+        if(! container)
+        {
+            return;
+        }
+
+        const doc = session.getActiveDocument(group.id);
         if(! doc || doc.kind !== 'preview')
         {
             container.hidden = true;
-            lastDocId = null;
+            lastDocIds.delete(group.id);
             return;
         }
 
         ///切换预览文件时回到顶部；同一文件内保持滚动位置
-        if(doc.id !== lastDocId)
+        if(lastDocIds.get(group.id) !== doc.id)
         {
             container.scrollTop = 0;
-            lastDocId = doc.id;
+            lastDocIds.set(group.id, doc.id);
         }
 
         container.innerHTML = marked.parse(doc.content);
         container.hidden = false;
     }
 
+    function renderAll()
+    {
+        session.listGroups().forEach(renderGroup);
+    }
+
+    renderAll();
+
     return {
-        refresh: render,
+        refresh: renderAll,
     };
 }

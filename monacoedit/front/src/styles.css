@@ -203,6 +203,74 @@ body.resizing {
     flex-direction: column;
 }
 
+/* 编辑区：左侧多编辑组 + 右侧符号面板 */
+.editor-area {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+}
+
+/* 编辑组容器：未拆分时纵向铺满，拆分后按 data-layout 决定排列方向 */
+.editor-groups {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.editor-groups[data-layout="right"] {
+    flex-direction: row;
+}
+
+.editor-groups[data-layout="left"] {
+    flex-direction: row-reverse;
+}
+
+.editor-groups[data-layout="down"] {
+    flex-direction: column;
+}
+
+.editor-groups[data-layout="up"] {
+    flex-direction: column-reverse;
+}
+
+/* 单个编辑组：标签栏 + 面包屑 + 编辑器，拆分后按比例平分 */
+.editor-group {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+}
+
+/* 分隔线：副组相对主组的视觉边界 */
+.editor-groups.is-split .editor-group + .editor-group {
+    border-left: 1px solid #3c3c3c;
+}
+
+.editor-groups.is-split[data-layout="left"] .editor-group + .editor-group {
+    border-left: none;
+    border-right: 1px solid #3c3c3c;
+}
+
+.editor-groups.is-split[data-layout="down"] .editor-group + .editor-group {
+    border-left: none;
+    border-top: 1px solid #3c3c3c;
+}
+
+.editor-groups.is-split[data-layout="up"] .editor-group + .editor-group {
+    border-left: none;
+    border-bottom: 1px solid #3c3c3c;
+}
+
+/* 活动编辑组：标签行下沿高亮，提示焦点所在组 */
+.editor-groups.is-split .editor-group.active > .tab-bar-row {
+    border-bottom-color: #007acc;
+}
+
 .editor-host {
     flex: 1;
     min-height: 0;
@@ -394,6 +462,76 @@ body.resizing {
     background: #1177bb;
 }
 
+/* 欢迎页：空工作区时占据编辑区，本身不是标签，打开文件后自动隐藏 */
+.welcome-view {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: #1e1e1e;
+    overflow: auto;
+}
+
+.welcome-view.hidden {
+    display: none;
+}
+
+.welcome-inner {
+    width: 100%;
+    max-width: 420px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.welcome-title {
+    font-size: 24px;
+    font-weight: 300;
+    color: #d4d4d4;
+    letter-spacing: 0.5px;
+}
+
+.welcome-subtitle {
+    font-size: 13px;
+    color: #8a8a8a;
+}
+
+.welcome-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 10px;
+}
+
+.welcome-action {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 10px;
+    font-family: inherit;
+    font-size: 13px;
+    color: #3794ff;
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.welcome-action:hover {
+    background: #2a2d2e;
+}
+
+.welcome-action-key {
+    flex: none;
+    font-size: 11px;
+    color: #7a7a7a;
+}
+
 /* 标签行：左侧固定“上一个/下一个/显示所有编辑器”按钮，标签区自适应 */
 .tab-bar-row {
     display: flex;
@@ -414,6 +552,12 @@ body.resizing {
 
 .tab-bar::-webkit-scrollbar {
     height: 0;
+}
+
+/* 标签拖拽悬停到另一个编辑组时提示可放下 */
+.tab-bar.drag-over {
+    background: #1f2d3a;
+    box-shadow: inset 0 0 0 1px #007acc;
 }
 
 .tab-list-btn {
@@ -505,6 +649,12 @@ body.resizing {
     color: #e2c08d;
 }
 
+/* 标签文件图标：复用 Seti 字形，固定 16px 宽避免撑动文字 */
+.tab-icon {
+    flex: none;
+    width: 16px;
+}
+
 .tab-label {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -531,27 +681,27 @@ body.resizing {
     color: #ffffff;
 }
 
+/* 与活动栏底部的折叠按钮位置一致：同为左下角 36x36 */
 .sidebar-reveal {
     display: none;
     position: absolute;
-    left: 0;
-    top: 50%;
-    transform: translateY(-50%);
+    left: 6px;
+    bottom: 8px;
     z-index: 10;
-    width: 18px;
-    height: 52px;
+    width: 36px;
+    height: 36px;
     padding: 0;
-    font-size: 12px;
-    color: #d4d4d4;
-    background: #3a3d41;
-    border: 1px solid #4a4d51;
-    border-left: none;
-    border-radius: 0 4px 4px 0;
+    font-size: 14px;
+    color: #9d9d9d;
+    background: #2d2d30;
+    border: 1px solid #3c3c3c;
+    border-radius: 3px;
     cursor: pointer;
 }
 
 .sidebar-reveal:hover {
-    background: #45494e;
+    color: #e8e8e8;
+    background: #3a3d41;
 }
 
 .workspace.sidebar-hidden .sidebar-reveal {
@@ -735,6 +885,27 @@ body.resizing {
     color: #ffffff;
 }
 
+/* 带二级菜单的项：文字左对齐、箭头靠右 */
+.context-item.has-submenu {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.context-arrow {
+    margin-left: 18px;
+    font-size: 10px;
+    color: #9d9d9d;
+}
+
+/* 二级菜单：相对主菜单绝对定位，默认向右展开 */
+.context-submenu {
+    position: absolute;
+    left: calc(100% + 2px);
+    top: 0;
+    min-width: 148px;
+}
+
 .modal-overlay {
     position: fixed;
     inset: 0;
@@ -767,6 +938,33 @@ body.resizing {
     font-size: 13px;
     line-height: 1.5;
     color: #cccccc;
+    word-break: break-all;
+}
+
+/* 关于对话框：多行“标签 - 值”信息 */
+.modal-details {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 12px;
+}
+
+.modal-detail-row {
+    display: flex;
+    gap: 12px;
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+.modal-detail-label {
+    flex: none;
+    width: 76px;
+    color: #999999;
+}
+
+.modal-detail-value {
+    flex: 1;
+    color: #e8e8e8;
     word-break: break-all;
 }
 
@@ -1243,6 +1441,19 @@ body.resizing {
     color: #ffffff;
 }
 
+.quickpick-item-swatch {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    border: 1px solid #6a6a6a;
+    border-radius: 2px;
+}
+
+.quickpick-item-check {
+    flex: none;
+    color: #4fc1ff;
+}
+
 .quickpick-item-desc {
     margin-left: auto;
     font-size: 12px;
@@ -1382,6 +1593,14 @@ body.resizing {
     min-height: 0;
     display: flex;
     position: relative;
+}
+
+/* 编辑器主区：承载 monaco 与 Markdown 预览覆盖层，右侧符号面板不参与覆盖 */
+.editor-main {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
 }
 
 .editor-body .editor-host {
@@ -2041,4 +2260,1072 @@ body.resizing-v {
 .run-configs[hidden],
 .run-error[hidden] {
     display: none;
+}
+
+/* 设置面板 */
+.settings-header {
+    flex: none;
+    padding: 8px 10px;
+    font-size: 12px;
+    color: #cccccc;
+    border-bottom: 1px solid #3c3c3c;
+}
+
+.settings-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 0;
+}
+
+.settings-section-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    color: #cccccc;
+    font-size: 12px;
+    text-align: left;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+}
+
+.settings-section-toggle:hover {
+    background: #2a2d2e;
+}
+
+.settings-arrow {
+    width: 10px;
+    font-size: 10px;
+    color: #9d9d9d;
+}
+
+.settings-section-body {
+    padding: 2px 8px 8px 12px;
+}
+
+.settings-section-body.hidden {
+    display: none;
+}
+
+/* 设置项：一行入口，右侧显示当前值，点击弹出快速选择 */
+.settings-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    color: #cccccc;
+    font-size: 12px;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    cursor: pointer;
+}
+
+.settings-item:hover {
+    background: #2a2d2e;
+}
+
+.settings-item-swatch {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    border: 1px solid #6a6a6a;
+    border-radius: 2px;
+}
+
+.settings-item-label {
+    flex: none;
+}
+
+.settings-item-value {
+    flex: 1;
+    min-width: 0;
+    color: #9d9d9d;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.settings-item-arrow {
+    flex: none;
+    font-size: 11px;
+    color: #9d9d9d;
+}
+
+/* 浅色主题：覆盖整个界面外壳（VS Code Light 风格），编辑区框架与 Monaco "vs" 主题一致 */
+body[data-theme="light"] {
+    background: #f3f3f3;
+    color: #3b3b3b;
+    color-scheme: light;
+}
+
+/* 顶部菜单栏与下拉菜单 */
+body[data-theme="light"] .menu-bar {
+    background: #f3f3f3;
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .menu-btn {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .menu-btn:hover,
+body[data-theme="light"] .menu-btn.open {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .menu-popup {
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+
+body[data-theme="light"] .menu-item {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .menu-item:hover:not(:disabled) {
+    color: #ffffff;
+    background: #0060c0;
+}
+
+body[data-theme="light"] .menu-item:disabled {
+    color: #a0a0a0;
+}
+
+body[data-theme="light"] .menu-item-shortcut,
+body[data-theme="light"] .menu-item-arrow {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .menu-separator {
+    background: #e5e5e5;
+}
+
+/* 左侧活动栏 */
+body[data-theme="light"] .activity-bar {
+    background: #f3f3f3;
+    border-right-color: #e5e5e5;
+}
+
+body[data-theme="light"] .activity-btn {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .activity-btn:hover {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .activity-btn.active {
+    color: #1f1f1f;
+    background: #e8e8e8;
+    box-shadow: inset 2px 0 0 #007acc;
+}
+
+/* 侧栏与文件树 */
+body[data-theme="light"] .sidebar {
+    background: #f3f3f3;
+    border-right-color: #e5e5e5;
+}
+
+body[data-theme="light"] .sidebar-main {
+    background: #f3f3f3;
+}
+
+body[data-theme="light"] .tree-header {
+    color: #3b3b3b;
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .tree-title {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .tree-open {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .tree-open:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .tree-body {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .tree-row {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .tree-row:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .tree-row.selected {
+    background: #0060c0;
+    color: #ffffff;
+}
+
+body[data-theme="light"] .tree-chevron {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .tree-label {
+    color: inherit;
+}
+
+body[data-theme="light"] .tree-empty {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .tree-refresh,
+body[data-theme="light"] .tree-close {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .tree-refresh:hover,
+body[data-theme="light"] .tree-close:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .splitter {
+    background: #e5e5e5;
+}
+
+body[data-theme="light"] .sidebar-reveal {
+    color: #3b3b3b;
+    background: #f3f3f3;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .sidebar-reveal:hover {
+    background: #e8e8e8;
+}
+
+/* 悬浮提示：浅色下改为白底深字 */
+body[data-theme="light"] .activity-btn[data-tip]::after,
+body[data-theme="light"] .sidebar-reveal[data-tip]::after,
+body[data-theme="light"] .tab-list-btn[data-tip]::after,
+body[data-theme="light"] .tab-tooltip {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+
+/* 右键菜单、面包屑下拉与编辑器切换器 */
+body[data-theme="light"] .context-menu {
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+
+body[data-theme="light"] .context-item {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .context-item:hover {
+    color: #ffffff;
+    background: #0060c0;
+}
+
+body[data-theme="light"] .context-arrow {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .context-submenu {
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .breadcrumb-menu {
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+
+body[data-theme="light"] .breadcrumb-option {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .breadcrumb-option:hover {
+    background: #0060c0;
+    color: #ffffff;
+}
+
+body[data-theme="light"] .breadcrumb-option.active {
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .breadcrumb-option.active:hover {
+    color: #ffffff;
+}
+
+body[data-theme="light"] .breadcrumb-option.parent {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .editor-picker-path {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .editor-picker-dirty {
+    color: #6b6b6b;
+}
+
+/* 标签页补充：脏标记与关闭按钮 */
+body[data-theme="light"] .tab-dirty {
+    color: #b89500;
+}
+
+body[data-theme="light"] .tab-close {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .tab-close:hover {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+/* 模态框 */
+body[data-theme="light"] .modal-overlay {
+    background: rgba(0, 0, 0, 0.25);
+}
+
+body[data-theme="light"] .modal-panel {
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+}
+
+body[data-theme="light"] .modal-title {
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .modal-message {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .modal-detail-label {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .modal-detail-value {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .modal-input {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .modal-input:focus {
+    border-color: #007acc;
+}
+
+body[data-theme="light"] .modal-ok {
+    color: #ffffff;
+    background: #007acc;
+    border-color: #007acc;
+}
+
+body[data-theme="light"] .modal-ok:hover {
+    background: #0062a3;
+}
+
+body[data-theme="light"] .modal-cancel {
+    color: #3b3b3b;
+    background: #f3f3f3;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .modal-cancel:hover {
+    background: #e8e8e8;
+}
+
+/* 搜索面板 */
+body[data-theme="light"] .search-panel,
+body[data-theme="light"] .search-group {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-head {
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .search-input,
+body[data-theme="light"] .search-filter,
+body[data-theme="light"] .search-replace-input {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .search-input::placeholder,
+body[data-theme="light"] .search-filter::placeholder,
+body[data-theme="light"] .search-replace-input::placeholder {
+    color: #a0a0a0;
+}
+
+body[data-theme="light"] .search-input:focus,
+body[data-theme="light"] .search-filter:focus,
+body[data-theme="light"] .search-replace-input:focus {
+    border-color: #007acc;
+}
+
+body[data-theme="light"] .search-mode {
+    color: #6b6b6b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .search-mode.active {
+    color: #ffffff;
+    background: #0060c0;
+    border-color: #0060c0;
+}
+
+body[data-theme="light"] .search-tool {
+    color: #6b6b6b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .search-tool:hover {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .search-tool.active {
+    color: #ffffff;
+    background: #0060c0;
+    border-color: #0060c0;
+}
+
+body[data-theme="light"] .search-link {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .search-link:hover,
+body[data-theme="light"] .search-link.active {
+    color: #006ab1;
+}
+
+body[data-theme="light"] .search-status {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .search-results {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-result {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-result:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .search-result-title {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-result-text {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-result-sub {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .search-group-head {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-group-head:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .search-group-chevron {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .search-group-name {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .search-group-dir {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .search-group-count {
+    color: #6b6b6b;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .search-result-replace {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .search-result-replace:hover {
+    color: #ffffff;
+    background: #0060c0;
+    border-color: #0060c0;
+}
+
+body[data-theme="light"] .search-select,
+body[data-theme="light"] .search-group-select {
+    accent-color: #007acc;
+}
+
+/* 快速选择命令面板 */
+body[data-theme="light"] .quickpick {
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+
+body[data-theme="light"] .quickpick-input {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-bottom: 1px solid #e5e5e5;
+}
+
+body[data-theme="light"] .quickpick-item {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .quickpick-item.selected {
+    color: #ffffff;
+    background: #0060c0;
+}
+
+body[data-theme="light"] .quickpick-item.selected .quickpick-item-check {
+    color: #ffffff;
+}
+
+body[data-theme="light"] .quickpick-item-swatch {
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .quickpick-item-desc {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .quickpick-empty {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .command-input {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .command-input:focus {
+    border-color: #007acc;
+}
+
+/* 输出面板 */
+body[data-theme="light"] .output-panel {
+    background: #f3f3f3;
+    border-top-color: #e5e5e5;
+}
+
+body[data-theme="light"] .output-header {
+    color: #3b3b3b;
+    background: #f3f3f3;
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .output-title {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .output-channel {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .output-channel:hover {
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .output-channel.active {
+    color: #1f1f1f;
+    border-bottom-color: #007acc;
+}
+
+body[data-theme="light"] .output-btn {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .output-btn:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .output-lines {
+    color: #3b3b3b;
+    background: #ffffff;
+}
+
+body[data-theme="light"] .output-line {
+    color: inherit;
+}
+
+body[data-theme="light"] .output-time {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .output-search {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .output-search::placeholder {
+    color: #a0a0a0;
+}
+
+body[data-theme="light"] .output-search:focus {
+    outline-color: #007acc;
+}
+
+body[data-theme="light"] .output-search-count {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .output-hit {
+    color: inherit;
+    background: #ffe9a8;
+}
+
+body[data-theme="light"] .output-hit.active {
+    color: #1f1f1f;
+    background: #f5c04a;
+}
+
+body[data-theme="light"] .output-nav:disabled {
+    color: #a0a0a0;
+}
+
+body[data-theme="light"] .output-settings {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+
+body[data-theme="light"] .output-setting-label {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .output-select {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .output-select:focus {
+    outline-color: #007acc;
+}
+
+/* 日志级别：浅底改用可读的深色 */
+body[data-theme="light"] .output-line.level-debug {
+    color: #006ab1;
+}
+
+body[data-theme="light"] .output-line.level-warn {
+    color: #b89500;
+}
+
+body[data-theme="light"] .output-line.level-error,
+body[data-theme="light"] .output-line.level-fatal {
+    color: #e51400;
+}
+
+/* 符号面板 */
+body[data-theme="light"] .symbol-panel {
+    background: #f3f3f3;
+    border-left-color: #e5e5e5;
+}
+
+body[data-theme="light"] .symbol-panel-header {
+    color: #3b3b3b;
+    background: #f3f3f3;
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .symbol-panel-title {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .symbol-panel-count {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .symbol-panel-close {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .symbol-panel-close:hover {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .symbol-list {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .symbol-row {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .symbol-row:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .symbol-kind {
+    color: #267f99;
+}
+
+body[data-theme="light"] .symbol-kind.kind-function,
+body[data-theme="light"] .symbol-kind.kind-method {
+    color: #795e26;
+}
+
+body[data-theme="light"] .symbol-kind.kind-field,
+body[data-theme="light"] .symbol-kind.kind-variable {
+    color: #001080;
+}
+
+body[data-theme="light"] .symbol-kind.kind-class,
+body[data-theme="light"] .symbol-kind.kind-module {
+    color: #267f99;
+}
+
+body[data-theme="light"] .symbol-name {
+    color: inherit;
+}
+
+body[data-theme="light"] .symbol-detail {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .symbol-empty {
+    color: #8f8f8f;
+}
+
+/* 运行视图 */
+body[data-theme="light"] .run-view {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .run-hint,
+body[data-theme="light"] .run-empty {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .run-missing {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .run-link {
+    color: #ffffff;
+    background: #007acc;
+    border-color: #007acc;
+}
+
+body[data-theme="light"] .run-link:hover {
+    background: #0062a3;
+}
+
+body[data-theme="light"] .run-configs {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .run-config-row {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .run-config-select {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .run-config-select:focus {
+    outline-color: #007acc;
+}
+
+body[data-theme="light"] .run-icon {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .run-icon:hover:not(:disabled) {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .run-icon:disabled {
+    color: #a0a0a0;
+}
+
+body[data-theme="light"] .run-start:not(:disabled) {
+    color: #388a34;
+}
+
+body[data-theme="light"] .run-stop:not(:disabled) {
+    color: #e51400;
+}
+
+body[data-theme="light"] .run-section-title {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .run-status {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .run-info {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .run-info-row {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .run-info-key {
+    color: #8f8f8f;
+}
+
+body[data-theme="light"] .run-info-value {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .run-error {
+    color: #e51400;
+}
+
+/* 设置面板 */
+body[data-theme="light"] .settings-header {
+    color: #3b3b3b;
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .settings-section-toggle {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .settings-section-toggle:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .settings-arrow {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .settings-item {
+    color: #3b3b3b;
+}
+
+body[data-theme="light"] .settings-item:hover {
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .settings-item-swatch {
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .settings-item-value {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .settings-item-arrow {
+    color: #6b6b6b;
+}
+
+/* 启动占位 */
+body[data-theme="light"] #splash {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .tab-bar-row {
+    background: #f3f3f3;
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .tab {
+    color: #6b6b6b;
+    border-right-color: #e5e5e5;
+}
+
+body[data-theme="light"] .tab:hover {
+    background: #e8e8e8;
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .tab.active {
+    background: #ffffff;
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .tab-list-btn {
+    color: #6b6b6b;
+    border-right-color: #e5e5e5;
+}
+
+body[data-theme="light"] .tab-list-btn:hover {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .run-btn {
+    border-right: none;
+    border-left-color: #e5e5e5;
+}
+
+body[data-theme="light"] .tab-bar.drag-over {
+    background: #e3f0fb;
+    box-shadow: inset 0 0 0 1px #007acc;
+}
+
+body[data-theme="light"] .breadcrumb {
+    background: #ffffff;
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .breadcrumb-item:hover {
+    background: #f0f0f0;
+}
+
+body[data-theme="light"] .breadcrumb-item.current {
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .breadcrumb-item + .breadcrumb-item::before {
+    color: #a0a0a0;
+}
+
+body[data-theme="light"] .editor-body,
+body[data-theme="light"] .image-preview,
+body[data-theme="light"] .binary-preview {
+    background: #ffffff;
+}
+
+body[data-theme="light"] .binary-preview-title {
+    color: #333333;
+}
+
+body[data-theme="light"] .binary-preview-detail {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .binary-preview-path {
+    color: #9a9a9a;
+}
+
+body[data-theme="light"] .welcome-view {
+    background: #ffffff;
+}
+
+body[data-theme="light"] .welcome-title {
+    color: #333333;
+}
+
+body[data-theme="light"] .welcome-subtitle {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .welcome-action {
+    color: #0066bf;
+}
+
+body[data-theme="light"] .welcome-action:hover {
+    background: #f0f0f0;
+}
+
+body[data-theme="light"] .welcome-action-key {
+    color: #8a8a8a;
+}
+
+body[data-theme="light"] .editor-groups.is-split .editor-group + .editor-group {
+    border-left-color: #e5e5e5;
+}
+
+body[data-theme="light"] .editor-groups.is-split[data-layout="left"] .editor-group + .editor-group {
+    border-right-color: #e5e5e5;
+}
+
+body[data-theme="light"] .editor-groups.is-split[data-layout="down"] .editor-group + .editor-group {
+    border-top-color: #e5e5e5;
+}
+
+body[data-theme="light"] .editor-groups.is-split[data-layout="up"] .editor-group + .editor-group {
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .markdown-preview {
+    background: #ffffff;
+    color: #333333;
+}
+
+body[data-theme="light"] .markdown-preview h1,
+body[data-theme="light"] .markdown-preview h2,
+body[data-theme="light"] .markdown-preview h3,
+body[data-theme="light"] .markdown-preview h4,
+body[data-theme="light"] .markdown-preview h5,
+body[data-theme="light"] .markdown-preview h6 {
+    color: #1f1f1f;
+}
+
+body[data-theme="light"] .markdown-preview h1 {
+    border-bottom-color: #e5e5e5;
+}
+
+body[data-theme="light"] .markdown-preview h2 {
+    border-bottom-color: #eeeeee;
+}
+
+body[data-theme="light"] .markdown-preview a {
+    color: #006ab1;
+}
+
+body[data-theme="light"] .markdown-preview code {
+    background: #f0f0f0;
+}
+
+body[data-theme="light"] .markdown-preview pre {
+    background: #f6f6f6;
+    border-color: #e5e5e5;
+}
+
+body[data-theme="light"] .markdown-preview blockquote {
+    border-left-color: #d0d0d0;
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .markdown-preview table th,
+body[data-theme="light"] .markdown-preview table td {
+    border-color: #e0e0e0;
+}
+
+body[data-theme="light"] .markdown-preview table tr:nth-child(2n) {
+    background: #f6f6f6;
 }

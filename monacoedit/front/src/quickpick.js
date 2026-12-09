@@ -84,6 +84,15 @@ export function createQuickPick()
             row.className = 'quickpick-item';
             row.classList.toggle('selected', i === selected);
 
+            ///可选色块：主题列表用它在名称前展示配色
+            if(item.swatch)
+            {
+                const swatch = document.createElement('span');
+                swatch.className = 'quickpick-item-swatch';
+                swatch.style.background = item.swatch;
+                row.appendChild(swatch);
+            }
+
             const label = document.createElement('span');
             label.className = 'quickpick-item-label';
             label.textContent = item.label;
@@ -95,6 +104,15 @@ export function createQuickPick()
                 desc.className = 'quickpick-item-desc';
                 desc.textContent = item.description;
                 row.appendChild(desc);
+            }
+
+            ///当前生效项打钩（主题列表使用）
+            if(item.current)
+            {
+                const check = document.createElement('span');
+                check.className = 'quickpick-item-check';
+                check.textContent = '✓';
+                row.appendChild(check);
             }
 
             ///用 mousedown 抢在输入框失焦前处理选择
@@ -216,6 +234,17 @@ export function createQuickPick()
         allItems = items;
         itemProvider = getItems;
         selected = 0;
+
+        ///存在当前生效项时默认选中它（如主题列表）
+        for(let i = 0; i < items.length; i++)
+        {
+            if(items[i].current)
+            {
+                selected = i;
+                break;
+            }
+        }
+
         input.value = '';
         input.placeholder = placeholder;
 

@@ -1,6 +1,30 @@
 ///标签栏：只负责渲染与交互，文档状态全部由 editor.js 维护
-export function createTabBar(container, { onActivate, onClose, onCloseOthers, onCloseAll, resolvePath })
+import { setiIconForFile } from './seti.js';
+
+///取路径最后一段（兼容 / 与 \），用于按真实文件名匹配图标
+function baseName(path)
 {
+    const text = String(path || '');
+    const index = Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\'));
+    return index >= 0 ? text.slice(index + 1) : text;
+}
+
+///跨标签栏拖拽时记录被拖动的标签 id：同一页面内多个标签栏共享
+let draggingId = '';
+
+export function createTabBar(container, options)
+{
+    const {
+        groupId = '',
+        onActivate,
+        onClose,
+        onCloseOthers,
+        onCloseAll,
+        onSplit,
+        onMoveTab,
+        resolvePath,
+    } = options || {};
+
     container.classList.add('tab-bar');
 
     ///滚轮横滑标签：竖直滚轮转成横向滚动，标签放不下时可滚动查看
@@ -21,6 +45,45 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
         hideTip();
         event.preventDefault();
     }, { passive: false });
+
+    ///把标签拖进本标签栏：切换到对应的编辑组
+    container.addEventListener('dragover', (event) =>
+    {
+        if(! draggingId)
+        {
+            return;
+        }
+
+        event.preventDefault();
+        if(event.dataTransfer)
+        {
+            event.dataTransfer.dropEffect = 'move';
+        }
+        container.classList.add('drag-over');
+    });
+
+    container.addEventListener('dragleave', (event) =>
+    {
+        if(! container.contains(event.relatedTarget))
+        {
+            container.classList.remove('drag-over');
+        }
+    });
+
+    container.addEventListener('drop', (event) =>
+    {
+        const id = draggingId || (event.dataTransfer ? event.dataTransfer.getData('text/plain') : '');
+        draggingId = '';
+        container.classList.remove('drag-over');
+
+        if(! id || ! onMoveTab)
+        {
+            return;
+        }
+
+        event.preventDefault();
+        onMoveTab(id, groupId);
+    });
 
     let activeId = '';
     let contextMenu = null;
@@ -91,29 +154,67 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
         textarea.remove();
     }
 
-    ///标签右键菜单：关闭 / 关闭其他 / 关闭全部 / 复制路径
+    ///标签右键菜单：关闭 / 关闭其他 / 关闭全部 / 复制路径 / 拆分编辑器（二级菜单选方向）
     function showContextMenu(x, y, item)
     {
         closeContextMenu();
-
-        const items = [
-            { label: '关闭', run: () => onClose(item.id) },
-            { label: '关闭其他', run: () => onCloseOthers(item.id) },
-            { label: '关闭全部', run: () => onCloseAll() },
-            { label: '复制路径', run: () => copyText(item.path || item.name) },
-        ];
 
         const menu = document.createElement('div');
         menu.className = 'context-menu';
         contextMenu = menu;
 
-        ///CEF 下 click 不可靠：松开(mouseup)时执行，click 作为兜底
+        ///按钮 -> 动作；CEF 下 click 不可靠，松开(mouseup)时执行，click 作为兜底
+        const actions = new Map();
         let activated = false;
+        let submenu = null;
+
+        function closeSubmenu()
+        {
+            if(submenu)
+            {
+                submenu.remove();
+                submenu = null;
+            }
+        }
+
+        function addItem(parent, label, run)
+        {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'context-item';
+            button.textContent = label;
+
+            if(run)
+            {
+                actions.set(button, run);
+            }
+
+            ///鼠标移到其他项时收起二级菜单
+            if(parent === menu)
+            {
+                button.addEventListener('mouseenter', () =>
+                {
+                    if(button !== splitButton)
+                    {
+                        closeSubmenu();
+                    }
+                });
+            }
+
+            parent.appendChild(button);
+            return button;
+        }
 
         function activate(event)
         {
             const button = event.target.closest ? event.target.closest('.context-item') : null;
-            if(! button || activated)
+            if(! button || activated || button.classList.contains('has-submenu'))
+            {
+                return;
+            }
+
+            const run = actions.get(button);
+            if(! run)
             {
                 return;
             }
@@ -122,13 +223,8 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
             event.stopPropagation();
             activated = true;
 
-            const action = items[Number(button.dataset.index)];
             closeContextMenu();
-
-            if(action)
-            {
-                action.run();
-            }
+            run();
         }
 
         ///按下阶段阻止冒泡，避免文档级监听在 mouseup 之前把菜单关掉
@@ -136,15 +232,54 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
         menu.addEventListener('mouseup', activate);
         menu.addEventListener('click', activate);
 
-        items.forEach((item, index) =>
+        addItem(menu, '关闭', () => onClose(item.id));
+        addItem(menu, '关闭其他', () => onCloseOthers(item.id));
+        addItem(menu, '关闭全部', () => onCloseAll());
+        addItem(menu, '复制路径', () => copyText(item.path || item.name));
+
+        const splitButton = addItem(menu, '拆分编辑器', null);
+        splitButton.classList.add('has-submenu');
+
+        const arrow = document.createElement('span');
+        arrow.className = 'context-arrow';
+        arrow.textContent = '▸';
+        splitButton.appendChild(arrow);
+
+        const directions = [
+            { label: '在左侧拆分', direction: 'left' },
+            { label: '在右侧拆分', direction: 'right' },
+            { label: '在上方拆分', direction: 'up' },
+            { label: '在下方拆分', direction: 'down' },
+        ];
+
+        function openSubmenu()
         {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'context-item';
-            button.textContent = item.label;
-            button.dataset.index = String(index);
-            menu.appendChild(button);
-        });
+            if(submenu)
+            {
+                return;
+            }
+
+            submenu = document.createElement('div');
+            submenu.className = 'context-menu context-submenu';
+
+            directions.forEach(({ label, direction }) =>
+            {
+                addItem(submenu, label, () => onSplit && onSplit(direction, item.id));
+            });
+
+            menu.appendChild(submenu);
+
+            ///默认贴右侧展开；窗口右侧空间不足时翻到左侧
+            submenu.style.top = `${splitButton.offsetTop}px`;
+            const rect = submenu.getBoundingClientRect();
+            if(rect.right > window.innerWidth - 4)
+            {
+                submenu.style.left = 'auto';
+                submenu.style.right = 'calc(100% + 2px)';
+            }
+        }
+
+        splitButton.addEventListener('mouseenter', openSubmenu);
 
         document.body.appendChild(menu);
 
@@ -192,6 +327,24 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
             dot.textContent = item.dirty ? '●' : '';
             tab.appendChild(dot);
 
+            ///文件类型图标：优先按路径文件名匹配，预览等标签名带后缀时也能命中
+            const iconEl = document.createElement('span');
+            iconEl.className = 'tab-icon';
+            if(item.virtual)
+            {
+                ///虚拟标签（欢迎页）使用固定字形，不走 Seti 文件图标
+                iconEl.textContent = '⌂';
+                iconEl.style.color = '#3794ff';
+            }
+            else
+            {
+                const icon = setiIconForFile(baseName(item.path) || item.name, item.languageId);
+                iconEl.classList.add('seti-glyph');
+                iconEl.style.color = icon.color;
+                iconEl.textContent = String.fromCharCode(icon.char);
+            }
+            tab.appendChild(iconEl);
+
             const label = document.createElement('span');
             label.className = 'tab-label';
             label.textContent = item.name;
@@ -209,9 +362,39 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
             });
             tab.appendChild(close);
 
-            ///悬浮显示完整路径；离开标签时收起
-            tab.addEventListener('mouseenter', () => showTip(tab, tipText));
-            tab.addEventListener('mouseleave', hideTip);
+            ///悬浮显示完整路径；离开标签时收起（虚拟标签不显示路径提示）
+            if(! item.virtual)
+            {
+                tab.addEventListener('mouseenter', () => showTip(tab, tipText));
+                tab.addEventListener('mouseleave', hideTip);
+            }
+
+            ///拖拽到另一个编辑组的标签栏即可移动标签（虚拟标签不可拖拽）
+            tab.draggable = ! item.virtual;
+            if(! item.virtual)
+            {
+                tab.addEventListener('dragstart', (event) =>
+                {
+                    draggingId = item.id;
+                    if(event.dataTransfer)
+                    {
+                        event.dataTransfer.effectAllowed = 'move';
+                        try
+                        {
+                            event.dataTransfer.setData('text/plain', item.id);
+                        }
+                        catch(error)
+                        {
+                            ///部分环境不允许自定义数据，模块内变量兜底
+                        }
+                    }
+                });
+                tab.addEventListener('dragend', () =>
+                {
+                    draggingId = '';
+                    container.classList.remove('drag-over');
+                });
+            }
 
             tab.addEventListener('mousedown', (event) =>
             {
@@ -230,13 +413,17 @@ export function createTabBar(container, { onActivate, onClose, onCloseOthers, on
                 }
             });
 
-            tab.addEventListener('contextmenu', (event) =>
+            ///虚拟标签（欢迎页）不提供右键菜单
+            if(! item.virtual)
             {
-                event.preventDefault();
-                event.stopPropagation();
-                hideTip();
-                showContextMenu(event.clientX, event.clientY, item);
-            });
+                tab.addEventListener('contextmenu', (event) =>
+                {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    hideTip();
+                    showContextMenu(event.clientX, event.clientY, item);
+                });
+            }
 
             container.appendChild(tab);
         });
