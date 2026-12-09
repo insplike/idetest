@@ -43,6 +43,8 @@ namespace Proto
         inline const QString FileRename      = QStringLiteral("file.rename");
         ///工程内删除（进回收站）
         inline const QString FileTrash       = QStringLiteral("file.trash");
+        ///把外部文件/文件夹复制到工程内指定目录
+        inline const QString FileCopyInto    = QStringLiteral("file.copyInto");
         ///在系统资源管理器中定位
         inline const QString FileReveal      = QStringLiteral("file.reveal");
         ///用系统默认浏览器打开外部链接（页面内链接不在 CEF 里跳转）

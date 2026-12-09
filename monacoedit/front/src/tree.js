@@ -1,6 +1,7 @@
 ///文件树：懒加载 dir.list，支持右键菜单（新建/重命名/删除/定位）、刷新与目录变更增量更新
 import { request } from './host.js';
-import { alertMessage, confirmAction, promptText } from './modal.js';
+import { alertMessage, confirmDelete, confirmReplace, promptText } from './modal.js';
+import { clearExternalDropHighlight, getExternalDragPaths, isExternalFileDrag, resetExternalDrag } from './externaldrag.js';
 import { setiGlyphHtml } from './seti.js';
 import { detectLanguage } from './language.js';
 
@@ -23,7 +24,7 @@ const TREE_CHEVRON_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="
 export const TREE_FOLDER_SVG = '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor">'
     + '<path d="M1.5 3.4c0-.5.4-.9.9-.9h3.4l1.4 1.6h6.4c.5 0 .9.4.9.9v7.6c0 .5-.4.9-.9.9H2.4c-.5 0-.9-.4-.9-.9z"/></svg>';
 
-export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
+export function createFileTree(container, { onOpenFile, onRenamed, onDeleted, onForget })
 {
     container.classList.add('file-tree');
 
@@ -52,6 +53,12 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
 
     ///当前高亮的行：同一时间只保留一个选中行
     let selectedRow = null;
+
+    ///当前工程根：外部文件拖入复制时需要判断工程是否已打开
+    let projectRoot = '';
+
+    ///外部文件拖入时高亮的行（目录行，或 null 表示工程根）
+    let dropRow = null;
 
     header.querySelector('.tree-open').addEventListener('click', () =>
     {
@@ -163,6 +170,7 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
             row.className = 'tree-row';
             row.style.paddingLeft = `${10 + depth * 14}px`;
             row.dataset.relPath = entry.relPath;
+            row.dataset.isDir = entry.isDir ? '1' : '';
 
             const chevron = document.createElement('span');
             chevron.className = 'tree-chevron';
@@ -375,6 +383,196 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
         return loadDir(key, node.host, node.depth).catch(reportError);
     }
 
+    ///------------- 外部文件拖入：复制到悬停目录 -------------
+
+    ///根据悬停位置确定目标目录：目录行=自身，文件行=父目录，空白=工程根
+    function resolveDropDir(target)
+    {
+        const row = target && target.closest ? target.closest('.tree-row') : null;
+        if(! row)
+        {
+            return '';
+        }
+
+        return row.dataset.isDir === '1' ? row.dataset.relPath : parentOf(row.dataset.relPath);
+    }
+
+    ///落点提示：高亮目标目录行，落在空白处时高亮整个树区域
+    function setDropHighlight(target)
+    {
+        const hovered = target && target.closest ? target.closest('.tree-row') : null;
+        let row = null;
+
+        if(hovered)
+        {
+            row = hovered.dataset.isDir === '1'
+                ? hovered
+                : (findRow(parentOf(hovered.dataset.relPath)) || hovered);
+        }
+
+        body.classList.toggle('drop-target-root', ! row);
+
+        if(dropRow === row)
+        {
+            return;
+        }
+
+        if(dropRow)
+        {
+            dropRow.classList.remove('drop-target');
+        }
+
+        dropRow = row;
+        if(dropRow)
+        {
+            dropRow.classList.add('drop-target');
+        }
+    }
+
+    function clearDropHighlight()
+    {
+        if(dropRow)
+        {
+            dropRow.classList.remove('drop-target');
+            dropRow = null;
+        }
+
+        body.classList.remove('drop-target-root');
+    }
+
+    container.addEventListener('dragover', (event) =>
+    {
+        if(! isExternalFileDrag(event))
+        {
+            return;
+        }
+
+        event.preventDefault();
+        event.stopPropagation();
+        if(event.dataTransfer)
+        {
+            event.dataTransfer.dropEffect = 'copy';
+        }
+
+        clearExternalDropHighlight();
+        dropRow = null;
+        setDropHighlight(event.target);
+    });
+
+    container.addEventListener('dragleave', (event) =>
+    {
+        if(isExternalFileDrag(event) && ! container.contains(event.relatedTarget))
+        {
+            clearDropHighlight();
+        }
+    });
+
+    container.addEventListener('drop', (event) =>
+    {
+        if(! isExternalFileDrag(event))
+        {
+            return;
+        }
+
+        event.preventDefault();
+        event.stopPropagation();
+        clearDropHighlight();
+
+        const dirRel = resolveDropDir(event.target);
+        const paths = getExternalDragPaths();
+        resetExternalDrag();
+
+        dropExternal(dirRel, paths).catch(reportError);
+    });
+
+    ///名称冲突检测：源路径的末级名称与目标目录已有条目重名时收集（保持拖入顺序）
+    async function findConflicts(dirRel, paths)
+    {
+        const result = await request('dir.list', { relPath: dirRel });
+        const existing = new Set((result.entries || []).map((entry) => entry.name));
+
+        const conflicts = [];
+        paths.forEach((path) =>
+        {
+            const parts = String(path).split(/[\\/]/).filter(Boolean);
+            const name = parts.length > 0 ? parts[parts.length - 1] : '';
+            if(name && existing.has(name) && ! conflicts.includes(name))
+            {
+                conflicts.push(name);
+            }
+        });
+
+        return conflicts;
+    }
+
+    ///把外部文件/文件夹复制到工程内指定目录
+    async function dropExternal(dirRel, paths)
+    {
+        if(! projectRoot)
+        {
+            alertMessage({ title: '复制失败', message: '尚未打开工程' });
+            return;
+        }
+
+        if(paths.length === 0)
+        {
+            return;
+        }
+
+        try
+        {
+            ///目标目录已有同名项时，询问替换还是保留两者
+            let overwrite = false;
+            const conflicts = await findConflicts(dirRel, paths);
+            if(conflicts.length > 0)
+            {
+                const choice = await confirmReplace({
+                    title: '文件已存在',
+                    message: `目标目录已存在以下同名项目：\n${conflicts.join('\n')}\n\n`
+                        + '替换会删除已存在的同名项目，保留两者将自动重命名新复制的内容。',
+                });
+
+                if(! choice)
+                {
+                    return;
+                }
+
+                overwrite = choice === 'replace';
+            }
+
+            const result = await request('file.copyInto', { dirRelPath: dirRel, paths, overwrite });
+            const entries = result.entries || [];
+            const failures = result.failures || [];
+
+            ///目标目录折叠时先展开，保证复制结果可见
+            const node = dirNodes.get(dirRel);
+            const row = dirRel ? findRow(dirRel) : null;
+            if(node && ! node.expanded && row)
+            {
+                await toggleDir(dirRel, row, node.depth - 1);
+            }
+
+            await refresh(dirRel);
+
+            if(entries.length === 1)
+            {
+                selectRow(findRow(entries[0].relPath));
+            }
+
+            if(failures.length > 0)
+            {
+                alertMessage({
+                    title: '部分文件复制失败',
+                    message: failures.map((item) => `${item.path}：${item.message}`).join('\n'),
+                });
+            }
+        }
+        catch(error)
+        {
+            alertMessage({ title: '复制失败', message: error.message || String(error) });
+        }
+    }
+
     async function createEntry(relDir, isDir)
     {
         const name = await promptText({
@@ -449,20 +647,30 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
 
     async function trashEntry(entry)
     {
-        const confirmed = await confirmAction({
+        const action = await confirmDelete({
             title: '删除',
-            message: `确定把“${entry.name}”移到回收站？`,
+            message: `请确认删除动作：“${entry.name}”`,
         });
 
-        if(! confirmed)
+        ///取消则不删除：标签、文档树与记忆都保持原样
+        if(! action)
         {
             return;
         }
 
         try
         {
-            const result = await request('file.trash', { relPath: entry.relPath });
+            const result = await request('file.trash', {
+                relPath: entry.relPath,
+                ///“完全删除”直接删除，不放入回收站
+                permanent: action === 'delete',
+            });
             refresh(parentOf(entry.relPath));
+
+            if(onForget)
+            {
+                onForget(entry.relPath);
+            }
 
             if(onDeleted)
             {
@@ -604,6 +812,8 @@ export function createFileTree(container, { onOpenFile, onRenamed, onDeleted })
         expandedDirs.clear();
         loadTokens.clear();
         selectedRow = null;
+        projectRoot = project && project.root ? project.root : '';
+        clearDropHighlight();
         body.innerHTML = '';
         delete body.dataset.treeSignature;
 

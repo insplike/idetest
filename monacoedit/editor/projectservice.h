@@ -43,8 +43,14 @@ public:
     bool renameEntry(const QString& relPath, const QString& newName,
                      QString& absPath, QString& error);
 
-    ///删除到回收站，成功时回传被删除项的绝对路径
-    bool trashEntry(const QString& relPath, QString& absPath, QString& error);
+    ///删除条目：permanent 为 true 时直接删除，否则移入回收站；成功时回传绝对路径
+    bool trashEntry(const QString& relPath, bool permanent, QString& absPath, QString& error);
+
+    ///把外部文件/文件夹复制到工程内 relDir 下
+    ///overwrite 为 false 时同名自动追加 (1)(2) 序号，为 true 时删除同名项后覆盖
+    ///entries 为成功项（relPath/name/isDir），failures 为失败项（path/message）
+    bool copyInto(const QString& relDir, const QStringList& sources, bool overwrite,
+                  QJsonArray& entries, QJsonArray& failures, QString& error);
 
     ///搜索/替换的匹配选项
     struct SearchOptions

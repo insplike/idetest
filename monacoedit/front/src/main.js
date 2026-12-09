@@ -13,7 +13,6 @@ import { createCompletionApi } from './lsp/completion-api.js';
 import { registerLuaProviders } from './lsp/monaco-providers.js';
 import { createFileTree } from './tree.js';
 import { createSearchPanel } from './search.js';
-import { createEditorsPicker } from './editors-picker.js';
 import { createCommandCenter } from './quickopen.js';
 import { createMenuBar } from './menubar.js';
 import { createMarkdownPreview } from './markdown-preview.js';
@@ -23,6 +22,7 @@ import { createSettingsPanel, loadTheme } from './settings.js';
 import { createRunView, LAUNCH_TEMPLATE } from './runview.js';
 import { isHostAvailable, listenEvents, request } from './host.js';
 import { alertDetails } from './modal.js';
+import { isExternalFileDrag, resetExternalDrag } from './externaldrag.js';
 
 ///按语言分发 worker：Monaco 内置的 json/css/html/ts 语言服务需要各自的 worker，
 ///统一返回编辑 worker 时，语言服务会因 loadForeignModule 失败报「Unexpected usage」
@@ -133,20 +133,20 @@ root.innerHTML = '<div class="menu-bar" id="menu-bar"></div>'
     + '<div class="editor-groups" id="editor-groups">'
     + '<div class="editor-group" id="editor-group-primary">'
     + '<div class="tab-bar-row">'
-    + '<button class="tab-list-btn" id="prev-editor-btn" type="button" aria-label="后退" data-tip="后退 (Alt+←)">'
+    + '<button class="tab-list-btn group-back" type="button" aria-label="后退" data-tip="后退 (Alt+←)">'
     + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
     + '<path d="M10.5 3.5 5 8l5.5 4.5V3.5z"/>'
     + '</svg></button>'
-    + '<button class="tab-list-btn" id="next-editor-btn" type="button" aria-label="前进" data-tip="前进 (Alt+→)">'
+    + '<button class="tab-list-btn group-forward" type="button" aria-label="前进" data-tip="前进 (Alt+→)">'
     + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
     + '<path d="M5.5 3.5 11 8l-5.5 4.5V3.5z"/>'
     + '</svg></button>'
-    + '<button class="tab-list-btn" id="tab-list-btn" type="button" aria-label="显示所有编辑器" data-tip="显示所有编辑器">'
+    + '<div class="tab-bar" id="tab-bar"></div>'
+    + '<button class="tab-list-btn run-btn" id="run-btn" type="button" aria-label="运行当前文件 (F5)" data-tip="运行当前文件 (F5)">▶</button>'
+    + '<button class="tab-list-btn group-tabs" type="button" aria-label="显示所有编辑器" data-tip="显示所有编辑器">'
     + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
     + '<path d="M3 3.5h10V5H3zM3 7h10v1.5H3zM3 10.5h10V12H3z"/>'
     + '</svg></button>'
-    + '<div class="tab-bar" id="tab-bar"></div>'
-    + '<button class="tab-list-btn run-btn" id="run-btn" type="button" aria-label="运行当前文件 (F5)" data-tip="运行当前文件 (F5)">▶</button>'
     + '</div>'
     + '<div class="breadcrumb" id="breadcrumb"></div>'
     + '<div class="editor-body">'
@@ -174,21 +174,6 @@ const runState = { running: false };
 ///侧栏宽度/隐藏状态挂在 workspace 上，root 现在是外层壳
 const workspaceEl = document.getElementById('workspace');
 
-const editorsPicker = createEditorsPicker(document.getElementById('tab-list-btn'), {
-    getState: () => session.listTabs(),
-    onSelect: (id) => session.activate(id),
-});
-
-document.getElementById('prev-editor-btn').addEventListener('click', () =>
-{
-    session.goBack();
-});
-
-document.getElementById('next-editor-btn').addEventListener('click', () =>
-{
-    session.goForward();
-});
-
 ///顶部菜单：文件（含最近目录）/ 视图；原生菜单栏已在宿主侧隐藏
 createMenuBar(document.getElementById('menu-bar'), {
     onOpenFile: () => session.open().catch(reportError),
@@ -211,6 +196,7 @@ createMenuBar(document.getElementById('menu-bar'), {
     getRecentFileItems: readRecentFileItems,
     onOpenRecentFile: (path) => session.openPath(path).catch(reportError),
     onClearRecentFiles: clearRecentFiles,
+    onShowWelcome: () => session.showWelcome(),
     onAbout: () => showAbout(),
 });
 
@@ -537,6 +523,43 @@ const tree = createFileTree(treePanel, {
     onOpenFile: (relPath) => session.openByRelPath(relPath),
     onRenamed: (oldPath, newPath) => session.renamePath(oldPath, newPath),
     onDeleted: (path) => session.closeByPath(path).catch(reportError),
+    ///删除（含取消）时移除记忆：最近文件列表 + 关闭干净标签让工作区记忆不再包含该文件
+    onForget: (relPath) =>
+    {
+        forgetRecentFile(relPath);
+        session.closeByPath(resolveAbsolutePath(relPath)).catch(reportError);
+    },
+});
+
+///------------- 外部文件拖入（操作系统） -------------
+///拖入的绝对路径由宿主在 dragEnter 时注入；工程树与编辑区各自处理落点，
+///这里统一兜底，阻止 CEF 把外部文件当作页面导航直接打开
+window.__monacoeditExternalDragReset = resetExternalDrag;
+
+document.addEventListener('dragover', (event) =>
+{
+    if(! isExternalFileDrag(event))
+    {
+        return;
+    }
+
+    event.preventDefault();
+    if(event.dataTransfer)
+    {
+        event.dataTransfer.dropEffect = 'copy';
+    }
+}, true);
+
+document.addEventListener('drop', (event) =>
+{
+    if(! isExternalFileDrag(event))
+    {
+        return;
+    }
+
+    ///落在工程树/编辑区以外：只拦截，不处理
+    event.preventDefault();
+    resetExternalDrag();
 });
 
 const search = createSearchPanel(searchPanel, {
@@ -868,6 +891,29 @@ function recordRecentFile(doc)
     catch(error)
     {
         ///存储不可用时只影响最近列表，不影响打开文件
+    }
+}
+
+///删除文件时从最近文件记忆中移除（确认框取消也一样移除）
+function forgetRecentFile(path)
+{
+    const absolutePath = resolveAbsolutePath(path);
+    if(! absolutePath)
+    {
+        return;
+    }
+
+    ///Windows 路径不区分大小写，按小写对齐
+    const target = absolutePath.toLowerCase();
+    const list = readRecentFiles().filter((item) => item.toLowerCase() !== target);
+
+    try
+    {
+        localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(list));
+    }
+    catch(error)
+    {
+        ///忽略存储异常
     }
 }
 

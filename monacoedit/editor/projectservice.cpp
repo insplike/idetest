@@ -993,7 +993,7 @@ bool ProjectService::renameEntry(const QString& relPath, const QString& newName,
     return true;
 }
 
-bool ProjectService::trashEntry(const QString& relPath, QString& absPath, QString& error)
+bool ProjectService::trashEntry(const QString& relPath, bool permanent, QString& absPath, QString& error)
 {
     if(! toAbsolute(relPath, absPath))
     {
@@ -1022,7 +1022,12 @@ bool ProjectService::trashEntry(const QString& relPath, QString& absPath, QStrin
     SHFILEOPSTRUCTW op = {};
     op.wFunc = FO_DELETE;
     op.pFrom = from.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    ///带 FOF_ALLOWUNDO 才进回收站；完全删除时不带该标志
+    op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    if(! permanent)
+    {
+        op.fFlags |= FOF_ALLOWUNDO;
+    }
 
     const int rc = SHFileOperationW(&op);
     if(rc != 0 || op.fAnyOperationsAborted)
@@ -1032,6 +1037,21 @@ bool ProjectService::trashEntry(const QString& relPath, QString& absPath, QStrin
     }
     return true;
 #else
+    ///完全删除：文件和目录都直接移除，不进回收站
+    if(permanent)
+    {
+        const bool removed = QFileInfo(absPath).isDir()
+            ? QDir(absPath).removeRecursively()
+            : QFile::remove(absPath);
+
+        if(! removed)
+        {
+            error = QStringLiteral("删除失败: %1").arg(relPath);
+            return false;
+        }
+        return true;
+    }
+
     if(QFileInfo(absPath).isDir())
     {
         error = QStringLiteral("当前平台不支持目录回收站删除");
@@ -1046,6 +1066,172 @@ bool ProjectService::trashEntry(const QString& relPath, QString& absPath, QStrin
     }
     return true;
 #endif
+}
+
+namespace
+{
+///复制目标已存在时追加 (1)(2)… 生成不冲突的路径
+QString uniqueCopyTarget(const QString& dirPath, const QString& name, bool isDir)
+{
+    QString target = QDir(dirPath).filePath(name);
+    if(! QFileInfo::exists(target))
+    {
+        return target;
+    }
+
+    ///文件夹保留完整名字，文件只对最后一级扩展名做拆分
+    QString base = name;
+    QString suffix;
+    if(! isDir)
+    {
+        const int dot = name.lastIndexOf(QLatin1Char('.'));
+        if(dot > 0)
+        {
+            base = name.left(dot);
+            suffix = name.mid(dot);
+        }
+    }
+
+    for(int index = 1; index < 1000; ++index)
+    {
+        const QString candidate = QStringLiteral("%1 (%2)%3").arg(base).arg(index).arg(suffix);
+        const QString path = QDir(dirPath).filePath(candidate);
+        if(! QFileInfo::exists(path))
+        {
+            return path;
+        }
+    }
+
+    return QDir(dirPath).filePath(QStringLiteral("%1 (copy)%2").arg(base, suffix));
+}
+
+///递归复制文件或文件夹；符号链接跳过，避免循环
+bool copyRecursively(const QString& source, const QString& target, QString& error)
+{
+    const QFileInfo info(source);
+    if(info.isDir())
+    {
+        if(! QDir().mkpath(target))
+        {
+            error = QStringLiteral("创建目录失败：%1").arg(QDir::toNativeSeparators(target));
+            return false;
+        }
+
+        const QFileInfoList children = QDir(source).entryInfoList(
+            QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks | QDir::Hidden);
+        for(const QFileInfo& child : children)
+        {
+            const QString childTarget = QDir(target).filePath(child.fileName());
+            if(! copyRecursively(child.absoluteFilePath(), childTarget, error))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if(! QFile::copy(source, target))
+    {
+        error = QStringLiteral("复制失败：%1").arg(QDir::toNativeSeparators(source));
+        return false;
+    }
+    return true;
+}
+}
+
+bool ProjectService::copyInto(const QString& relDir, const QStringList& sources, bool overwrite,
+                              QJsonArray& entries, QJsonArray& failures, QString& error)
+{
+    if(m_root.isEmpty())
+    {
+        error = QStringLiteral("尚未打开工程");
+        return false;
+    }
+
+    QString absDir;
+    if(! toAbsolute(relDir, absDir) || ! QFileInfo(absDir).isDir())
+    {
+        error = QStringLiteral("目标目录不在工程内: %1").arg(relDir);
+        return false;
+    }
+
+    for(const QString& source : sources)
+    {
+        const QFileInfo info(source);
+        QJsonObject failure;
+        failure.insert(QStringLiteral("path"), QDir::fromNativeSeparators(source));
+
+        if(! info.exists())
+        {
+            failure.insert(QStringLiteral("message"), QStringLiteral("文件不存在"));
+            failures.append(failure);
+            continue;
+        }
+
+        if(! info.isFile() && ! info.isDir())
+        {
+            failure.insert(QStringLiteral("message"), QStringLiteral("不是文件或文件夹"));
+            failures.append(failure);
+            continue;
+        }
+
+        const QString sourcePath = QDir::cleanPath(info.absoluteFilePath());
+        const QString name = info.fileName();
+        const QString target = overwrite
+            ? QDir(absDir).filePath(name)
+            : uniqueCopyTarget(absDir, name, info.isDir());
+        const QString cleanTarget = QDir::cleanPath(target);
+
+        ///文件夹不能复制到自身内部，否则递归会无限展开；覆盖自身也会先删掉源
+        if(cleanTarget == sourcePath
+            || (info.isDir()
+                && cleanTarget.startsWith(sourcePath + QLatin1Char('/'))))
+        {
+            failure.insert(QStringLiteral("message"), QStringLiteral("不能复制到自身内部"));
+            failures.append(failure);
+            continue;
+        }
+
+        ///覆盖目录前会先删除目标，若源位于该目录内会连源一起删除
+        if(overwrite && sourcePath.startsWith(cleanTarget + QLatin1Char('/')))
+        {
+            failure.insert(QStringLiteral("message"),
+                           QStringLiteral("不能覆盖源文件所在的目录"));
+            failures.append(failure);
+            continue;
+        }
+
+        ///覆盖模式：先删除已存在的同名项，再按其原名复制
+        if(overwrite && QFileInfo::exists(cleanTarget))
+        {
+            const bool removed = QFileInfo(cleanTarget).isDir()
+                ? QDir(cleanTarget).removeRecursively()
+                : QFile::remove(cleanTarget);
+            if(! removed)
+            {
+                failure.insert(QStringLiteral("message"),
+                               QStringLiteral("无法覆盖已存在的项：%1").arg(name));
+                failures.append(failure);
+                continue;
+            }
+        }
+
+        QString copyError;
+        if(! copyRecursively(sourcePath, cleanTarget, copyError))
+        {
+            failure.insert(QStringLiteral("message"), copyError);
+            failures.append(failure);
+            continue;
+        }
+
+        QJsonObject entry;
+        entry.insert(QStringLiteral("relPath"), toRelative(cleanTarget));
+        entry.insert(QStringLiteral("name"), QFileInfo(cleanTarget).fileName());
+        entry.insert(QStringLiteral("isDir"), info.isDir());
+        entries.append(entry);
+    }
+
+    return true;
 }
 
 QJsonObject ProjectService::search(const QString& query, const QString& mode,

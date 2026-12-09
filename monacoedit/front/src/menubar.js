@@ -5,7 +5,7 @@ import { request } from './host.js';
 ///创建顶部菜单栏
 ///handlers: { onOpenFile, onOpenFolder, onSave, onSaveAs, onToggleConsole, onToggleMarkdown,
 ///            onToggleSymbols, isSymbolsVisible, onSplitEditor, onUnsplit, isSplit,
-///            onRun, onStop, isRunning, onAbout }
+///            onRun, onStop, isRunning, onShowWelcome, onAbout }
 export function createMenuBar(container, handlers)
 {
     const menus = [
@@ -266,6 +266,8 @@ export function createMenuBar(container, handlers)
     function buildHelpMenu()
     {
         return [
+            { label: '欢迎页', run: () => handlers.onShowWelcome() },
+            { separator: true },
             { label: '关于 monacoedit', run: () => handlers.onAbout() },
         ];
     }

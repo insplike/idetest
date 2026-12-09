@@ -12,6 +12,10 @@ export function createLspClient(monaco)
     let nextId = 1;
     let capabilities = {};
     const openUris = new Set();
+    ///每个 uri 宿主侧已持有的文本版本；版本相同就不再重复推送全文（切换大文件时最明显）
+    const syncedVersions = new Map();
+    ///待发送的增量变更：按事件顺序累积，防抖后合并成一次 didChange
+    const pendingChanges = new Map();
     ///initialize 完成前的文档操作先排队，保持 didOpen → didChange 的顺序
     const queue = [];
 
@@ -127,7 +131,8 @@ export function createLspClient(monaco)
         return !! (model && ! model.isDisposed() && model.getLanguageId() === 'lua');
     }
 
-    function openDocument(model)
+    ///磁盘文件不再随 didOpen 携带全文：宿主按路径读盘（解码/换行规则与 file.read 一致）
+    function openDocument(model, options)
     {
         if(! isLuaModel(model))
         {
@@ -141,14 +146,49 @@ export function createLspClient(monaco)
         }
 
         openUris.add(uri);
-        notify('textDocument/didOpen', {
-            textDocument: {
-                uri,
-                languageId: 'lua',
-                version: model.getVersionId(),
-                text: model.getValue(),
-            },
+        pendingChanges.delete(uri);
+        syncedVersions.set(uri, model.getVersionId());
+
+        const textDocument = {
+            uri,
+            languageId: 'lua',
+            version: model.getVersionId(),
+        };
+
+        if(model.uri.scheme === 'file' && ! (options && options.inline))
+        {
+            textDocument.fromDisk = true;
+            ///「仍然打开」的二进制文件需宿主忽略二进制判定后强制解码
+            if(options && options.force)
+            {
+                textDocument.force = true;
+            }
+        }
+        else
+        {
+            ///未命名等内存文档没有磁盘路径，只能随报文携带全文
+            textDocument.text = model.getValue();
+        }
+
+        notify('textDocument/didOpen', { textDocument });
+    }
+
+    ///发送已排队的增量变更；没有待发内容时返回 false
+    function flushPending(uri)
+    {
+        const pending = pendingChanges.get(uri);
+        if(! pending || pending.changes.length === 0)
+        {
+            return false;
+        }
+
+        pendingChanges.delete(uri);
+        syncedVersions.set(uri, pending.version);
+        notify('textDocument/didChange', {
+            textDocument: { uri, version: pending.version },
+            contentChanges: pending.changes,
         });
+        return true;
     }
 
     function changeDocument(model)
@@ -161,15 +201,93 @@ export function createLspClient(monaco)
         const uri = uriOf(model);
         if(! openUris.has(uri))
         {
-            openDocument(model);
+            ///模型可能已改动（错过 didOpen）：直接带当前全文补发
+            openDocument(model, { inline: true });
             return;
         }
 
-        ///阶段一用全量同步：change:1
+        flushPending(uri);
+        const version = model.getVersionId();
+
+        ///内容与宿主一致（例如仅切换标签、请求符号时）直接跳过，避免主线程取全文
+        if(syncedVersions.get(uri) === version)
+        {
+            return;
+        }
+
+        ///回退全量：外部重载等绕过增量队列的整篇替换
+        const text = model.getValue();
+        syncedVersions.set(uri, version);
         notify('textDocument/didChange', {
-            textDocument: { uri, version: model.getVersionId() },
-            contentChanges: [{ text: model.getValue() }],
+            textDocument: { uri, version },
+            contentChanges: [{ text }],
         });
+    }
+
+    ///记录一次 Monaco 内容事件里的增量变更（range 为 1 基，转成 LSP 的 0 基）
+    function recordContentChanges(model, changes)
+    {
+        if(! isLuaModel(model) || ! Array.isArray(changes) || changes.length === 0)
+        {
+            return;
+        }
+
+        const uri = uriOf(model);
+        if(! openUris.has(uri))
+        {
+            ///尚未 opened：直接按当前最新内容补发 didOpen
+            openDocument(model, { inline: true });
+            return;
+        }
+
+        const converted = [];
+        for(const change of changes)
+        {
+            if(! change || ! change.range)
+            {
+                continue;
+            }
+
+            converted.push({
+                range: {
+                    start: {
+                        line: change.range.startLineNumber - 1,
+                        character: change.range.startColumn - 1,
+                    },
+                    end: {
+                        line: change.range.endLineNumber - 1,
+                        character: change.range.endColumn - 1,
+                    },
+                },
+                text: change.text || '',
+            });
+        }
+
+        if(converted.length === 0)
+        {
+            pendingChanges.delete(uri);
+            return;
+        }
+
+        let pending = pendingChanges.get(uri);
+        if(! pending)
+        {
+            pending = { changes: [], version: 0 };
+            pendingChanges.set(uri, pending);
+        }
+
+        ///Monaco 的 changes 已按位置倒序，直接追加即可被宿主按顺序应用
+        for(const change of converted)
+        {
+            pending.changes.push(change);
+        }
+        pending.version = model.getVersionId();
+    }
+
+    ///立即把待发变更送到宿主（保存前 / 请求前 / 关闭前调用）
+    function flushContentChanges(model)
+    {
+        changeDocument(model);
     }
 
     function saveDocument(model)
@@ -194,6 +312,9 @@ export function createLspClient(monaco)
         {
             return;
         }
+
+        pendingChanges.delete(uri);
+        syncedVersions.delete(uri);
 
         notify('textDocument/didClose', { textDocument: { uri } });
         monaco.editor.setModelMarkers(model, 'lua', []);
@@ -372,6 +493,8 @@ export function createLspClient(monaco)
         isReady: () => initialized,
         openDocument,
         changeDocument,
+        recordContentChanges,
+        flushContentChanges,
         saveDocument,
         closeDocument,
         completion,

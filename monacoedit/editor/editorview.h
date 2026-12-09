@@ -9,6 +9,9 @@
 #include "luaservice/languageservice.h"
 
 class FileData;
+class QDragEnterEvent;
+class QDragLeaveEvent;
+class QDropEvent;
 
 ///Monaco 编辑器视图：接管 cefQuery 的业务分发，并把文件/编辑状态同步给宿主窗口
 class EditorView : public XHCefView
@@ -76,6 +79,12 @@ protected:
                    const QVariantList& paramList) override;
     void queryCanceled(qint64 queryId) override;
 
+    ///外部文件拖入：渲染进程只能拿到文件名，宿主把绝对路径注入页面，
+    ///由页面按落点决定“编辑区打开 / 工程区复制”
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
+
 private:
     void handleOpenDialog(qint64 queryId, bool persistent);
     ///按绝对路径打开任意文件（最近文件）
@@ -96,6 +105,8 @@ private:
     void handleFileCreate(qint64 queryId, bool persistent, const QVariantMap& param);
     void handleFileRename(qint64 queryId, bool persistent, const QVariantMap& param);
     void handleFileTrash(qint64 queryId, bool persistent, const QVariantMap& param);
+    ///把外部拖入的文件/文件夹复制到工程内指定目录
+    void handleFileCopyInto(qint64 queryId, bool persistent, const QVariantMap& param);
     void handleFileReveal(qint64 queryId, bool persistent, const QVariantMap& param);
     ///交给系统默认浏览器打开外部链接
     void handleOpenUrl(qint64 queryId, bool persistent, const QVariantMap& param);

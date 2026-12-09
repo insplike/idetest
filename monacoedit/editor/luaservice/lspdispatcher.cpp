@@ -1,5 +1,7 @@
 #include "lspdispatcher.h"
 
+#include "../filedata.h"
+#include "../fileservice.h"
 #include "languageservice.h"
 #include "providers.h"
 #include "providers2.h"
@@ -25,6 +27,46 @@ QJsonObject makeResponse(const QJsonValue& id, const QJsonValue& result)
     return response;
 }
 
+///按行号/列号在当前文本中取偏移（用于增量变更；文本以 \n 为主，兼容 \r\n）
+int offsetInText(const QString& text, int line, int character)
+{
+    if(line < 0)
+    {
+        return 0;
+    }
+
+    const int n = text.size();
+    int currentLine = 0;
+    int lineStart = 0;
+    int i = 0;
+    while(i < n && currentLine < line)
+    {
+        const QChar ch = text.at(i);
+        if(ch == QLatin1Char('\r'))
+        {
+            if(i + 1 < n && text.at(i + 1) == QLatin1Char('\n'))
+            {
+                ++i;
+            }
+            ++currentLine;
+            lineStart = i + 1;
+        }
+        else if(ch == QLatin1Char('\n'))
+        {
+            ++currentLine;
+            lineStart = i + 1;
+        }
+        ++i;
+    }
+
+    if(currentLine < line)
+    {
+        return n;
+    }
+
+    return qBound(lineStart, lineStart + qMax(0, character), n);
+}
+
 ///语言 API 存根目录：全局 <exe>/lua-api 或工程 .monacoedit/lua-api
 bool isApiStubPath(const QString& path)
 {
@@ -43,7 +85,8 @@ QJsonObject LspDispatcher::capabilities() const
 {
     QJsonObject sync;
     sync.insert(QStringLiteral("openClose"), true);
-    sync.insert(QStringLiteral("change"), 1);
+    ///2 = 增量同步；无 range 的 contentChange 仍按全量处理，兼容前端兜底
+    sync.insert(QStringLiteral("change"), 2);
 
     QJsonObject save;
     save.insert(QStringLiteral("includeText"), false);
@@ -151,8 +194,29 @@ QJsonObject LspDispatcher::handle(const QString& json)
         Document opened;
         opened.uri = uri;
         opened.path = QUrl(uri).toLocalFile();
-        opened.setContent(textDocument.value(QStringLiteral("text")).toString(),
-                          textDocument.value(QStringLiteral("version")).toInt());
+
+        QString text;
+        if(textDocument.contains(QStringLiteral("text")))
+        {
+            text = textDocument.value(QStringLiteral("text")).toString();
+        }
+        else if(! opened.path.isEmpty())
+        {
+            ///前端对大文件不再携带全文：由宿主按与编辑器一致的解码规则读盘
+            FileData data;
+            QString error;
+            const bool force = textDocument.value(QStringLiteral("force")).toBool();
+            if(FileService::read(opened.path, &data, error, force))
+            {
+                text = data.content;
+            }
+            else
+            {
+                qWarning("LSP didOpen 读盘失败：%s", qPrintable(error));
+            }
+        }
+
+        opened.setContent(text, textDocument.value(QStringLiteral("version")).toInt());
 
         m_service->m_documents.insert(uri, opened);
         m_service->publishDiagnostics(m_service->m_documents[uri]);
@@ -171,8 +235,36 @@ QJsonObject LspDispatcher::handle(const QString& json)
             const QJsonArray changes = params.value(QStringLiteral("contentChanges")).toArray();
             if(! changes.isEmpty())
             {
-                const QString text = changes.last().toObject()
-                                         .value(QStringLiteral("text")).toString();
+                QString text = it->text;
+
+                ///逐条应用：带 range 的按行列替换，无 range 的视为全量
+                for(const QJsonValue& value : changes)
+                {
+                    const QJsonObject change = value.toObject();
+                    const QString changeText = change.value(QStringLiteral("text")).toString();
+                    const QJsonObject range = change.value(QStringLiteral("range")).toObject();
+
+                    if(range.isEmpty())
+                    {
+                        text = changeText;
+                        continue;
+                    }
+
+                    const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+                    const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+
+                    const int startOffset = offsetInText(
+                        text, start.value(QStringLiteral("line")).toInt(),
+                        start.value(QStringLiteral("character")).toInt());
+                    const int endOffset = offsetInText(
+                        text, end.value(QStringLiteral("line")).toInt(),
+                        end.value(QStringLiteral("character")).toInt());
+
+                    const int from = qMin(startOffset, endOffset);
+                    const int length = qMax(0, qMax(startOffset, endOffset) - from);
+                    text.replace(from, length, changeText);
+                }
+
                 const int version = textDocument.value(QStringLiteral("version"))
                                         .toInt(it->version + 1);
                 it->setContent(text, version);

@@ -9,8 +9,92 @@ function baseName(path)
     return index >= 0 ? text.slice(index + 1) : text;
 }
 
-///跨标签栏拖拽时记录被拖动的标签 id：同一页面内多个标签栏共享
-let draggingId = '';
+///标签栏注册表：拖放落点按元素反查所属编辑组
+const tabBars = new WeakMap();
+///当前正在拖拽的标签来源；OSR 下原生 HTML5 拖放已打通，不再用鼠标事件模拟
+let dragSource = null;
+
+///当前标签拖拽来源（未拖拽时为 null），供编辑区等其他落点复用
+export function getTabDragSource()
+{
+    return dragSource;
+}
+
+///------------- 原生 HTML5 拖拽标签 -------------
+
+///清除所有标签栏与标签上的落点提示
+function clearDropMarks()
+{
+    document.querySelectorAll('.tab-bar.drag-over').forEach((bar) =>
+    {
+        bar.classList.remove('drag-over');
+    });
+
+    document.querySelectorAll('.tab.drop-before, .tab.drop-after').forEach((tab) =>
+    {
+        tab.classList.remove('drop-before', 'drop-after');
+    });
+
+    ///编辑区落点高亮一并收起
+    document.querySelectorAll('.editor-group.drop-target').forEach((group) =>
+    {
+        group.classList.remove('drop-target');
+    });
+}
+
+///落在标签右半边时：插入到下一个标签之前
+function nextTabId(tab)
+{
+    const next = tab.nextElementSibling;
+    return next && next.classList.contains('tab') && ! next.classList.contains('virtual')
+        ? next.dataset.id
+        : '';
+}
+
+///按光标位置命中标签栏，计算插入位置（左半插前、右半插到下一个之前、空白追加）
+///返回落点所属标签栏与插入位置；不在任何标签栏内返回 null
+function updateDropTarget(x, y)
+{
+    const source = dragSource;
+    const el = document.elementFromPoint(x, y);
+    const bar = el && el.closest ? el.closest('.tab-bar') : null;
+    const entry = bar ? tabBars.get(bar) : null;
+
+    clearDropMarks();
+
+    if(! source || ! entry)
+    {
+        return null;
+    }
+
+    const hovered = el.closest('.tab');
+    let beforeId = '';
+
+    if(hovered && hovered.dataset.id && ! hovered.classList.contains('virtual'))
+    {
+        if(hovered.dataset.id === source.docId)
+        {
+            ///拖回自身：让 beforeId 指向自己，移动逻辑判定为无变化
+            beforeId = source.docId;
+        }
+        else
+        {
+            const rect = hovered.getBoundingClientRect();
+            const after = x > rect.left + rect.width / 2;
+
+            ///按悬浮位置只高亮命中标签的半个，作为插入提示
+            hovered.classList.add(after ? 'drop-after' : 'drop-before');
+            beforeId = after ? nextTabId(hovered) : hovered.dataset.id;
+        }
+    }
+    else
+    {
+        ///标签之间的空白处：整条标签栏提示追加到末尾
+        bar.classList.add('drag-over');
+    }
+
+    return { entry, beforeId };
+}
 
 export function createTabBar(container, options)
 {
@@ -46,10 +130,14 @@ export function createTabBar(container, options)
         event.preventDefault();
     }, { passive: false });
 
-    ///把标签拖进本标签栏：切换到对应的编辑组
+    ///登记本标签栏：拖放落点按元素反查编辑组
+    tabBars.set(container, { groupId, onMoveTab });
+
+    ///标签拖拽经过：dragover 必须 preventDefault 才允许 drop
     container.addEventListener('dragover', (event) =>
     {
-        if(! draggingId)
+        ///只有内部标签拖拽才接管；外部拖入（文件/链接）交给 CEF 默认处理
+        if(! dragSource)
         {
             return;
         }
@@ -59,30 +147,41 @@ export function createTabBar(container, options)
         {
             event.dataTransfer.dropEffect = 'move';
         }
-        container.classList.add('drag-over');
+
+        updateDropTarget(event.clientX, event.clientY);
     });
 
+    ///离开标签栏时清除落点提示；经过子元素会反复触发，需判断是否真的离开
     container.addEventListener('dragleave', (event) =>
     {
+        if(! dragSource)
+        {
+            return;
+        }
+
         if(! container.contains(event.relatedTarget))
         {
-            container.classList.remove('drag-over');
+            clearDropMarks();
         }
     });
 
+    ///在标签栏上松开：计算落点并通知编辑组移动标签
     container.addEventListener('drop', (event) =>
     {
-        const id = draggingId || (event.dataTransfer ? event.dataTransfer.getData('text/plain') : '');
-        draggingId = '';
-        container.classList.remove('drag-over');
-
-        if(! id || ! onMoveTab)
+        const source = dragSource;
+        if(! source)
         {
             return;
         }
 
         event.preventDefault();
-        onMoveTab(id, groupId);
+        const target = updateDropTarget(event.clientX, event.clientY);
+        clearDropMarks();
+
+        if(target && target.entry && target.entry.onMoveTab)
+        {
+            target.entry.onMoveTab(source.docId, target.entry.groupId, target.beforeId, source.groupId);
+        }
     });
 
     let activeId = '';
@@ -318,6 +417,8 @@ export function createTabBar(container, options)
             const tab = document.createElement('div');
             tab.className = 'tab';
             tab.dataset.id = item.id;
+            ///虚拟标签（欢迎页）不参与拖拽与插入位置计算
+            tab.classList.toggle('virtual', !! item.virtual);
             ///悬浮显示绝对路径（工程内文件由外部拼上工程根）
             const tipText = item.path ? (resolvePath ? resolvePath(item.path) : item.path) : item.name;
             tab.classList.toggle('active', item.id === active);
@@ -369,33 +470,6 @@ export function createTabBar(container, options)
                 tab.addEventListener('mouseleave', hideTip);
             }
 
-            ///拖拽到另一个编辑组的标签栏即可移动标签（虚拟标签不可拖拽）
-            tab.draggable = ! item.virtual;
-            if(! item.virtual)
-            {
-                tab.addEventListener('dragstart', (event) =>
-                {
-                    draggingId = item.id;
-                    if(event.dataTransfer)
-                    {
-                        event.dataTransfer.effectAllowed = 'move';
-                        try
-                        {
-                            event.dataTransfer.setData('text/plain', item.id);
-                        }
-                        catch(error)
-                        {
-                            ///部分环境不允许自定义数据，模块内变量兜底
-                        }
-                    }
-                });
-                tab.addEventListener('dragend', () =>
-                {
-                    draggingId = '';
-                    container.classList.remove('drag-over');
-                });
-            }
-
             tab.addEventListener('mousedown', (event) =>
             {
                 hideTip();
@@ -412,6 +486,37 @@ export function createTabBar(container, options)
                     onActivate(item.id);
                 }
             });
+
+            ///非虚拟标签可拖拽：走原生 HTML5 拖放，OSR 下由 CEF 起拖并回灌 dragover/drop
+            if(! item.virtual)
+            {
+                tab.draggable = true;
+
+                tab.addEventListener('dragstart', (event) =>
+                {
+                    dragSource = { docId: item.id, groupId };
+                    tab.classList.add('dragging');
+                    document.body.classList.add('tab-dragging');
+                    hideTip();
+
+                    if(event.dataTransfer)
+                    {
+                        ///move 语义：拖到其他编辑组代表移动标签
+                        event.dataTransfer.effectAllowed = 'move';
+                        ///必须写入数据，否则拖拽不会真正启动
+                        event.dataTransfer.setData('text/plain', item.id);
+                    }
+                });
+
+                ///拖拽结束（无论成功与否）都要清掉状态与落点提示
+                tab.addEventListener('dragend', () =>
+                {
+                    tab.classList.remove('dragging');
+                    document.body.classList.remove('tab-dragging');
+                    dragSource = null;
+                    clearDropMarks();
+                });
+            }
 
             ///虚拟标签（欢迎页）不提供右键菜单
             if(! item.virtual)

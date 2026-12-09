@@ -116,26 +116,41 @@ export function createEditorsPicker(button, { getState, onSelect } = {})
         menu.style.top = `${Math.min(rect.bottom + 2, window.innerHeight - 40)}px`;
     }
 
-    button.addEventListener('click', (event) =>
+    function onButtonClick(event)
     {
         event.preventDefault();
         event.stopPropagation();
         open();
-    });
+    }
 
-    document.addEventListener('mousedown', (event) =>
+    function onDocumentMouseDown(event)
     {
         if(menu && ! menu.contains(event.target) && ! button.contains(event.target))
         {
             closeMenu();
         }
-    });
+    }
 
-    document.addEventListener('keydown', (event) =>
+    function onDocumentKeyDown(event)
     {
         if(event.key === 'Escape')
         {
             closeMenu();
         }
-    });
+    }
+
+    button.addEventListener('click', onButtonClick);
+    document.addEventListener('mousedown', onDocumentMouseDown);
+    document.addEventListener('keydown', onDocumentKeyDown);
+
+    ///销毁：移除按钮与全局监听，并收起菜单（编辑组合并时调用）
+    function destroy()
+    {
+        closeMenu();
+        button.removeEventListener('click', onButtonClick);
+        document.removeEventListener('mousedown', onDocumentMouseDown);
+        document.removeEventListener('keydown', onDocumentKeyDown);
+    }
+
+    return { destroy };
 }

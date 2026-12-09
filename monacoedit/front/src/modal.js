@@ -1,5 +1,5 @@
 ///轻量模态框：CEF 下 window.prompt/confirm 可能被拦截，统一用 DOM 实现
-function openModal({ title, message, input, details })
+function openModal({ title, message, input, details, okText, buttons })
 {
     return new Promise((resolve) =>
     {
@@ -64,19 +64,32 @@ function openModal({ title, message, input, details })
         actions.className = 'modal-actions';
         panel.appendChild(actions);
 
-        const cancel = document.createElement('button');
-        cancel.className = 'modal-cancel';
-        cancel.type = 'button';
-        cancel.textContent = '取消';
-        ///纯信息展示没有“取消”语义
-        cancel.style.display = details ? 'none' : '';
-        actions.appendChild(cancel);
+        ///自定义按钮组（如删除确认的三个动作）；未提供时使用默认的取消/确定
+        const defs = Array.isArray(buttons) && buttons.length > 0
+            ? buttons
+            : [
+                { label: '取消', value: null, kind: 'cancel', hidden: !! details },
+                { label: okText || '确定', value: true, kind: 'ok' },
+            ];
 
-        const ok = document.createElement('button');
-        ok.className = 'modal-ok';
-        ok.type = 'button';
-        ok.textContent = '确定';
-        actions.appendChild(ok);
+        const buttonElements = [];
+
+        defs.forEach((def) =>
+        {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = def.kind === 'ok' ? 'modal-ok' : (def.kind === 'danger' ? 'modal-danger' : 'modal-cancel');
+            button.textContent = def.label || '';
+            button.style.display = def.hidden ? 'none' : '';
+            button.addEventListener('click', () =>
+            {
+                finish(inputElement && def.kind === 'ok' ? inputElement.value.trim() : def.value);
+            });
+            actions.appendChild(button);
+            buttonElements.push({ def, button });
+        });
+
+        const okEntry = buttonElements.find((item) => item.def.kind === 'ok') || buttonElements[0];
 
         function finish(result)
         {
@@ -91,17 +104,12 @@ function openModal({ title, message, input, details })
             {
                 finish(null);
             }
-            else if(event.key === 'Enter')
+            else if(event.key === 'Enter' && okEntry)
             {
-                ok.click();
+                okEntry.button.click();
             }
         }
 
-        cancel.addEventListener('click', () => finish(null));
-        ok.addEventListener('click', () =>
-        {
-            finish(inputElement ? inputElement.value.trim() : true);
-        });
         ///只允许通过按钮或 Esc 关闭：点击遮罩（例如切回编辑器）不应误关提示框
         document.addEventListener('keydown', onKey);
 
@@ -112,9 +120,9 @@ function openModal({ title, message, input, details })
             inputElement.focus();
             inputElement.select();
         }
-        else
+        else if(okEntry)
         {
-            ok.focus();
+            okEntry.button.focus();
         }
     });
 }
@@ -126,10 +134,38 @@ export function promptText({ title = '', message, value = '' })
         .then((result) => (typeof result === 'string' ? result : null));
 }
 
-///确认框：确认返回 true
-export function confirmAction({ title = '确认', message = '' })
+///确认框：确认返回 true；okText 可自定义确认按钮文案
+export function confirmAction({ title = '确认', message = '', okText = '' })
 {
-    return openModal({ title, message }).then((result) => result === true);
+    return openModal({ title, message, okText }).then((result) => result === true);
+}
+
+///删除确认框：取消返回 null，“移入回收站”返回 'trash'，“完全删除”返回 'delete'
+export function confirmDelete({ title = '删除', message = '' })
+{
+    return openModal({
+        title,
+        message,
+        buttons: [
+            { label: '取消', value: null, kind: 'cancel' },
+            { label: '移入回收站', value: 'trash', kind: 'ok' },
+            { label: '完全删除', value: 'delete', kind: 'danger' },
+        ],
+    });
+}
+
+///复制冲突确认框：取消返回 null，“保留两者”返回 'keep'，“替换”返回 'replace'
+export function confirmReplace({ title = '文件已存在', message = '' })
+{
+    return openModal({
+        title,
+        message,
+        buttons: [
+            { label: '取消', value: null, kind: 'cancel' },
+            { label: '保留两者', value: 'keep', kind: 'ok' },
+            { label: '替换', value: 'replace', kind: 'danger' },
+        ],
+    });
 }
 
 ///提示框：只有一个确定按钮

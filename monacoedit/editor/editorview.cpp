@@ -11,6 +11,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMimeData>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDropEvent>
 #include <QProcess>
 #include <QDesktopServices>
 #include <QUrl>
@@ -31,6 +37,33 @@ namespace
     QString toCompactJson(const QJsonObject& obj)
     {
         return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    }
+
+    ///外部文件拖入的路径注入脚本：渲染进程的 DataTransfer 只有文件名，
+    ///绝对路径由宿主从 QMimeData 取出后写入 window.__externalDragFiles
+    QString externalDragPathsScript(const QMimeData* mimeData)
+    {
+        if(! mimeData || ! mimeData->hasUrls())
+        {
+            return QString();
+        }
+
+        QJsonArray files;
+        for(const QUrl& url : mimeData->urls())
+        {
+            if(url.isLocalFile())
+            {
+                files.append(QDir::fromNativeSeparators(url.toLocalFile()));
+            }
+        }
+
+        if(files.isEmpty())
+        {
+            return QString();
+        }
+
+        return QStringLiteral("window.__externalDragFiles = %1;")
+            .arg(QString::fromUtf8(QJsonDocument(files).toJson(QJsonDocument::Compact)));
     }
 
     ///最近工程记录存放在 %APPDATA%/monacoedit/monacoedit.ini
@@ -221,6 +254,7 @@ EditorView::EditorView(QWidget* parent, const QString& initUrl, bool urlToFolder
     registerOnqueryMethod(Proto::Method::FileCreate);
     registerOnqueryMethod(Proto::Method::FileRename);
     registerOnqueryMethod(Proto::Method::FileTrash);
+    registerOnqueryMethod(Proto::Method::FileCopyInto);
     registerOnqueryMethod(Proto::Method::FileReveal);
     registerOnqueryMethod(Proto::Method::ShellOpenUrl);
     registerOnqueryMethod(Proto::Method::ProjectSearch);
@@ -319,6 +353,52 @@ EditorView* EditorView::create(QWidget* parent, const QString& initUrl, bool url
 
     return static_cast<EditorView*>(
         xhCefManager->createView(parent, initUrl, urlToFolder));
+}
+
+///外部文件拖入：强制按“复制”动作处理
+///避免按住 Shift 时源程序按“移动”执行，误把文件从原位置搬走
+namespace
+{
+void forceCopyAction(QDropEvent* event)
+{
+    if(! event || ! event->mimeData() || ! event->mimeData()->hasUrls())
+    {
+        return;
+    }
+
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+}
+
+///外部文件拖入：在 CEF 转发拖拽事件前把绝对路径写入页面
+///（页面 drop 时据此打开文件或复制到工程目录）
+void EditorView::dragEnterEvent(QDragEnterEvent* event)
+{
+    const QString script = externalDragPathsScript(event->mimeData());
+    if(! script.isEmpty())
+    {
+        executeJavaScript(script);
+    }
+
+    XHCefView::dragEnterEvent(event);
+    forceCopyAction(event);
+}
+
+void EditorView::dragLeaveEvent(QDragLeaveEvent* event)
+{
+    ///离开视图时清空路径与落点高亮，避免残留状态影响后续内部拖拽
+    executeJavaScript(QStringLiteral(
+        "window.__monacoeditExternalDragReset && window.__monacoeditExternalDragReset();"));
+
+    XHCefView::dragLeaveEvent(event);
+}
+
+void EditorView::dropEvent(QDropEvent* event)
+{
+    ///拖入路径已在 dragEnter 注入；此处仅转发，由页面按落点处理
+    XHCefView::dropEvent(event);
+    forceCopyAction(event);
 }
 
 bool EditorView::readIntoState(const QString& path, FileData* out, QString& error,
@@ -622,6 +702,10 @@ void EditorView::queryExec(const QString& queryName,
     else if(queryName == Proto::Method::FileTrash)
     {
         handleFileTrash(queryId, persistent, param);
+    }
+    else if(queryName == Proto::Method::FileCopyInto)
+    {
+        handleFileCopyInto(queryId, persistent, param);
     }
     else if(queryName == Proto::Method::FileReveal)
     {
@@ -1192,10 +1276,12 @@ void EditorView::handleFileTrash(qint64 queryId, bool persistent, const QVariant
     }
 
     const QString relPath = param.value(QStringLiteral("relPath")).toString();
+    ///permanent 为 true 表示完全删除（不放入回收站）
+    const bool permanent = param.value(QStringLiteral("permanent")).toBool();
 
     QString absPath;
     QString error;
-    if(! m_project.trashEntry(relPath, absPath, error))
+    if(! m_project.trashEntry(relPath, permanent, absPath, error))
     {
         replyFail(queryId, persistent, QStringLiteral("E_TRASH"), error);
         return;
@@ -1204,6 +1290,50 @@ void EditorView::handleFileTrash(qint64 queryId, bool persistent, const QVariant
     QJsonObject result;
     result.insert(QStringLiteral("relPath"), relPath);
     result.insert(QStringLiteral("path"), QDir::fromNativeSeparators(absPath));
+    replyOk(queryId, persistent, result);
+}
+
+void EditorView::handleFileCopyInto(qint64 queryId, bool persistent, const QVariantMap& param)
+{
+    if(! m_project.isOpen())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_NO_PROJECT"),
+                  QStringLiteral("尚未打开工程"));
+        return;
+    }
+
+    const QString relDir = param.value(QStringLiteral("dirRelPath")).toString();
+
+    QStringList sources;
+    for(const QVariant& item : param.value(QStringLiteral("paths")).toList())
+    {
+        const QString path = item.toString();
+        if(! path.isEmpty())
+        {
+            sources.append(path);
+        }
+    }
+
+    if(sources.isEmpty())
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_PARAM"),
+                  QStringLiteral("没有可复制的文件"));
+        return;
+    }
+
+    QJsonArray entries;
+    QJsonArray failures;
+    QString error;
+    const bool overwrite = param.value(QStringLiteral("overwrite")).toBool();
+    if(! m_project.copyInto(relDir, sources, overwrite, entries, failures, error))
+    {
+        replyFail(queryId, persistent, QStringLiteral("E_COPY"), error);
+        return;
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("entries"), entries);
+    result.insert(QStringLiteral("failures"), failures);
     replyOk(queryId, persistent, result);
 }
 

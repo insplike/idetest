@@ -246,24 +246,27 @@ body.resizing {
     position: relative;
 }
 
-/* 分隔线：副组相对主组的视觉边界 */
-.editor-groups.is-split .editor-group + .editor-group {
-    border-left: 1px solid #3c3c3c;
+/* 分窗分隔条：位于主组与副组之间，拖拽调整主组大小 */
+.group-splitter {
+    flex: 0 0 5px;
+    background: #3c3c3c;
+    position: relative;
+    z-index: 2;
+    touch-action: none;
 }
 
-.editor-groups.is-split[data-layout="left"] .editor-group + .editor-group {
-    border-left: none;
-    border-right: 1px solid #3c3c3c;
+.group-splitter:hover {
+    background: #007acc;
 }
 
-.editor-groups.is-split[data-layout="down"] .editor-group + .editor-group {
-    border-left: none;
-    border-top: 1px solid #3c3c3c;
+.editor-groups[data-layout="right"] .group-splitter,
+.editor-groups[data-layout="left"] .group-splitter {
+    cursor: col-resize;
 }
 
-.editor-groups.is-split[data-layout="up"] .editor-group + .editor-group {
-    border-left: none;
-    border-bottom: 1px solid #3c3c3c;
+.editor-groups[data-layout="down"] .group-splitter,
+.editor-groups[data-layout="up"] .group-splitter {
+    cursor: row-resize;
 }
 
 /* 活动编辑组：标签行下沿高亮，提示焦点所在组 */
@@ -560,6 +563,50 @@ body.resizing {
     box-shadow: inset 0 0 0 1px #007acc;
 }
 
+/* 拖动中的标签变淡 */
+.tab.dragging {
+    opacity: 0.5;
+}
+
+/* 落点按悬浮位置提示：命中标签左/右半时，用边框框出对应半边 */
+.tab.drop-before::after,
+.tab.drop-after::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 50%;
+    box-sizing: border-box;
+    border: 1px solid #007acc;
+    background: rgba(0, 122, 204, 0.15);
+    pointer-events: none;
+}
+
+.tab.drop-before::after {
+    left: 0;
+}
+
+.tab.drop-after::after {
+    right: 0;
+}
+
+/* 拖拽标签悬停在编辑区（标签栏之外）：整组描边提示落点 */
+.editor-group.drop-target::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border: 1px solid #007acc;
+    background: rgba(0, 122, 204, 0.08);
+    pointer-events: none;
+    z-index: 5;
+}
+
+body.tab-dragging,
+body.tab-dragging * {
+    cursor: grabbing !important;
+    user-select: none !important;
+}
+
 .tab-list-btn {
     position: relative;
     flex: none;
@@ -580,12 +627,15 @@ body.resizing {
     background: #3a3d41;
 }
 
-/* 运行/停止按钮固定在标签行最右侧 */
+/* 运行/停止按钮：位于标签行右侧，紧邻“显示所有编辑器” */
 .run-btn {
-    border-right: none;
-    border-left: 1px solid #3c3c3c;
     font-size: 12px;
     line-height: 1;
+}
+
+/* 标签行最右按钮贴着窗口边缘，不需要分隔线 */
+.tab-bar-row > .tab-list-btn:last-child {
+    border-right: none;
 }
 
 .run-btn.running {
@@ -620,6 +670,7 @@ body.resizing {
 }
 
 .tab {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -778,6 +829,18 @@ body.resizing {
 
 .tree-row.selected {
     background: #04395e;
+}
+
+/* 外部文件拖入：悬停目录行 / 工程根空白区域的落点提示 */
+.tree-row.drop-target {
+    background: rgba(0, 122, 204, 0.25);
+    outline: 1px dashed #007acc;
+    outline-offset: -1px;
+}
+
+.tree-body.drop-target-root {
+    outline: 1px dashed #007acc;
+    outline-offset: -4px;
 }
 
 .tree-chevron {
@@ -992,7 +1055,8 @@ body.resizing {
 }
 
 .modal-ok,
-.modal-cancel {
+.modal-cancel,
+.modal-danger {
     flex: none;
     padding: 5px 16px;
     font-size: 13px;
@@ -1008,6 +1072,16 @@ body.resizing {
 
 .modal-ok:hover {
     background: #1177bb;
+}
+
+.modal-danger {
+    color: #ffffff;
+    background: #a1260d;
+    border: 1px solid #a1260d;
+}
+
+.modal-danger:hover {
+    background: #c42b1c;
 }
 
 .modal-cancel {
@@ -1959,6 +2033,28 @@ body.resizing-v {
     display: none;
 }
 
+/* 左缘拖拽条：左右拖动调整符号面板宽度 */
+.symbol-resizer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -3px;
+    width: 6px;
+    z-index: 12;
+    cursor: col-resize;
+}
+
+.symbol-resizer:hover,
+body.symbol-resizing .symbol-resizer {
+    background: rgba(0, 122, 204, 0.35);
+}
+
+body.symbol-resizing,
+body.symbol-resizing * {
+    cursor: col-resize !important;
+    user-select: none !important;
+}
+
 .symbol-panel-header {
     flex: none;
     height: 28px;
@@ -2006,6 +2102,26 @@ body.resizing-v {
     padding: 4px 0 12px;
 }
 
+.symbol-search {
+    flex: none;
+    margin: 6px 8px 2px;
+    padding: 3px 8px;
+    color: #cccccc;
+    font-size: 12px;
+    background: #1f1f1f;
+    border: 1px solid #3c3c3c;
+    border-radius: 4px;
+    outline: none;
+}
+
+.symbol-search:focus {
+    border-color: #007acc;
+}
+
+.symbol-search::placeholder {
+    color: #7f7f7f;
+}
+
 .symbol-row {
     display: flex;
     align-items: center;
@@ -2024,6 +2140,35 @@ body.resizing-v {
 
 .symbol-row:hover {
     background: #2a2d2e;
+}
+
+/* 子层缩进：用容器 margin-left 累积层级，并画出竖向引导线 */
+.symbol-children {
+    margin-left: 14px;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.symbol-node.collapsed > .symbol-children {
+    display: none;
+}
+
+.symbol-twisty {
+    flex: none;
+    width: 14px;
+    text-align: center;
+    color: #8a8a8a;
+    font-size: 10px;
+    line-height: 20px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.symbol-twisty:hover {
+    color: #ffffff;
+}
+
+.symbol-twisty.empty {
+    visibility: hidden;
 }
 
 .symbol-kind {
@@ -2646,6 +2791,16 @@ body[data-theme="light"] .modal-ok:hover {
     background: #0062a3;
 }
 
+body[data-theme="light"] .modal-danger {
+    color: #ffffff;
+    background: #c42b1c;
+    border-color: #c42b1c;
+}
+
+body[data-theme="light"] .modal-danger:hover {
+    background: #a1260d;
+}
+
 body[data-theme="light"] .modal-cancel {
     color: #3b3b3b;
     background: #f3f3f3;
@@ -2992,12 +3147,34 @@ body[data-theme="light"] .symbol-list {
     color: #3b3b3b;
 }
 
+body[data-theme="light"] .symbol-search {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #d0d0d0;
+}
+
+body[data-theme="light"] .symbol-search::placeholder {
+    color: #8a8a8a;
+}
+
 body[data-theme="light"] .symbol-row {
     color: #3b3b3b;
 }
 
 body[data-theme="light"] .symbol-row:hover {
     background: #e8e8e8;
+}
+
+body[data-theme="light"] .symbol-children {
+    border-left-color: rgba(0, 0, 0, 0.1);
+}
+
+body[data-theme="light"] .symbol-twisty {
+    color: #6b6b6b;
+}
+
+body[data-theme="light"] .symbol-twisty:hover {
+    color: #1f1f1f;
 }
 
 body[data-theme="light"] .symbol-kind {
@@ -3196,11 +3373,6 @@ body[data-theme="light"] .tab-list-btn:hover {
     background: #e8e8e8;
 }
 
-body[data-theme="light"] .run-btn {
-    border-right: none;
-    border-left-color: #e5e5e5;
-}
-
 body[data-theme="light"] .tab-bar.drag-over {
     background: #e3f0fb;
     box-shadow: inset 0 0 0 1px #007acc;
@@ -3265,20 +3437,12 @@ body[data-theme="light"] .welcome-action-key {
     color: #8a8a8a;
 }
 
-body[data-theme="light"] .editor-groups.is-split .editor-group + .editor-group {
-    border-left-color: #e5e5e5;
+body[data-theme="light"] .group-splitter {
+    background: #e5e5e5;
 }
 
-body[data-theme="light"] .editor-groups.is-split[data-layout="left"] .editor-group + .editor-group {
-    border-right-color: #e5e5e5;
-}
-
-body[data-theme="light"] .editor-groups.is-split[data-layout="down"] .editor-group + .editor-group {
-    border-top-color: #e5e5e5;
-}
-
-body[data-theme="light"] .editor-groups.is-split[data-layout="up"] .editor-group + .editor-group {
-    border-bottom-color: #e5e5e5;
+body[data-theme="light"] .group-splitter:hover {
+    background: #007acc;
 }
 
 body[data-theme="light"] .markdown-preview {
