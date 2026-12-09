@@ -8,7 +8,13 @@ function logError(error)
     console.error(error && error.message ? error.message : error);
 }
 
-export function createCommandCenter({ host, onOpenFile, getCommands, focusEditor, resolvePath = null, getRecentFiles = null })
+///后退/前进按钮图标（与编辑器标签行保持一致）
+const ICON_BACK = '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">'
+    + '<path d="M10.5 3.5 5 8l5.5 4.5V3.5z"/></svg>';
+const ICON_FORWARD = '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">'
+    + '<path d="M5.5 3.5 11 8l-5.5 4.5V3.5z"/></svg>';
+
+export function createCommandCenter({ host, onOpenFile, getCommands, focusEditor, resolvePath = null, getRecentFiles = null, onGoBack = null, onGoForward = null, canGoBack = null, canGoForward = null })
 {
     const wrap = document.createElement('div');
     wrap.className = 'command-center';
@@ -21,8 +27,40 @@ export function createCommandCenter({ host, onOpenFile, getCommands, focusEditor
     input.readOnly = true;
     input.placeholder = '搜索文件或命令（Ctrl+P / F1）';
 
+    ///后退/前进放在输入框左侧，沿用活动分窗的导航栈逻辑
+    function createHistoryButton(label, tip, icon, action)
+    {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'command-history-btn';
+        button.setAttribute('aria-label', label);
+        button.title = tip;
+        button.innerHTML = icon;
+        button.addEventListener('click', () =>
+        {
+            if(action)
+            {
+                action();
+            }
+        });
+        return button;
+    }
+
+    const backButton = createHistoryButton('后退', '后退 (Alt+←)', ICON_BACK, onGoBack);
+    const forwardButton = createHistoryButton('前进', '前进 (Alt+→)', ICON_FORWARD, onGoForward);
+    wrap.appendChild(backButton);
+    wrap.appendChild(forwardButton);
     wrap.appendChild(input);
     host.appendChild(wrap);
+
+    ///按当前活动分窗的导航栈刷新按钮可用状态：不能后退/前进时置灰
+    function refreshHistory()
+    {
+        backButton.disabled = ! (canGoBack && canGoBack());
+        forwardButton.disabled = ! (canGoForward && canGoForward());
+    }
+
+    refreshHistory();
 
     ///弹出面板：自带输入框与候选列表，定位到常驻输入框上覆盖它
     const quickPick = createQuickPick();
@@ -208,5 +246,5 @@ export function createCommandCenter({ host, onOpenFile, getCommands, focusEditor
 
     input.addEventListener('click', triggerCommands);
 
-    return { openFiles, openCommands, invalidate };
+    return { openFiles, openCommands, invalidate, refreshHistory };
 }

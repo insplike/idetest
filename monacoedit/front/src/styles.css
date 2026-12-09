@@ -627,10 +627,25 @@ body.tab-dragging * {
     background: #3a3d41;
 }
 
-/* 运行/停止按钮：位于标签行右侧，紧邻“显示所有编辑器” */
+/* 无历史可回退/前进时置灰且不响应悬停 */
+.tab-list-btn:disabled,
+.tab-list-btn:disabled:hover {
+    color: #6a6a6a;
+    background: transparent;
+    cursor: default;
+}
+
+/* 运行/停止按钮：位于标签行右侧，紧邻“显示所有编辑器”
+   运行态绿色 ▶，运行中红色 ■，与普通标签按钮区分 */
 .run-btn {
     font-size: 12px;
     line-height: 1;
+    color: #89d185;
+}
+
+.run-btn:hover {
+    color: #b6f0b1;
+    background: #3a3d41;
 }
 
 /* 标签行最右按钮贴着窗口边缘，不需要分隔线 */
@@ -638,7 +653,8 @@ body.tab-dragging * {
     border-right: none;
 }
 
-.run-btn.running {
+.run-btn.running,
+.run-btn.running:hover {
     color: #f14c4c;
 }
 
@@ -1550,10 +1566,14 @@ body.tab-dragging * {
     top: 50%;
     transform: translate(-50%, -50%);
     width: min(480px, 46vw);
+    display: flex;
+    align-items: center;
+    gap: 4px;
 }
 
 .command-input {
-    width: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
     box-sizing: border-box;
     height: 22px;
     padding: 0 10px;
@@ -1564,6 +1584,36 @@ body.tab-dragging * {
     font-size: 12px;
     outline: none;
     cursor: pointer;
+}
+
+/* 常驻命令中心左侧的后退/前进按钮 */
+.command-history-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid #3c3c3c;
+    border-radius: 4px;
+    background: #1f1f1f;
+    color: #cccccc;
+    cursor: pointer;
+}
+
+.command-history-btn:hover {
+    background: #2d2d30;
+    color: #ffffff;
+}
+
+/* 无历史可回退/前进时置灰且不响应悬停 */
+.command-history-btn:disabled,
+.command-history-btn:disabled:hover {
+    opacity: .4;
+    background: #1f1f1f;
+    color: #cccccc;
+    cursor: default;
 }
 
 .command-input:focus {
@@ -2993,6 +3043,24 @@ body[data-theme="light"] .command-input {
     border-color: #cecece;
 }
 
+body[data-theme="light"] .command-history-btn {
+    color: #3b3b3b;
+    background: #ffffff;
+    border-color: #cecece;
+}
+
+body[data-theme="light"] .command-history-btn:hover {
+    color: #1f1f1f;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .command-history-btn:disabled,
+body[data-theme="light"] .command-history-btn:disabled:hover {
+    opacity: .4;
+    color: #3b3b3b;
+    background: #ffffff;
+}
+
 body[data-theme="light"] .command-input:focus {
     border-color: #007acc;
 }
@@ -3371,6 +3439,26 @@ body[data-theme="light"] .tab-list-btn {
 body[data-theme="light"] .tab-list-btn:hover {
     color: #1f1f1f;
     background: #e8e8e8;
+}
+
+body[data-theme="light"] .run-btn {
+    color: #388a34;
+}
+
+body[data-theme="light"] .run-btn:hover {
+    color: #2f7729;
+    background: #e8e8e8;
+}
+
+body[data-theme="light"] .run-btn.running,
+body[data-theme="light"] .run-btn.running:hover {
+    color: #d13438;
+}
+
+body[data-theme="light"] .tab-list-btn:disabled,
+body[data-theme="light"] .tab-list-btn:disabled:hover {
+    color: #b6b6b6;
+    background: transparent;
 }
 
 body[data-theme="light"] .tab-bar.drag-over {

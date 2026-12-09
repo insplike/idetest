@@ -18,7 +18,7 @@ import { createMenuBar } from './menubar.js';
 import { createMarkdownPreview } from './markdown-preview.js';
 import { createOutputPanel } from './outputpanel.js';
 import { createSymbolPanel } from './symbols.js';
-import { createSettingsPanel, loadTheme } from './settings.js';
+import { createSettingsPanel, loadTheme, defineColorThemes, uiVariantFor } from './settings.js';
 import { createRunView, LAUNCH_TEMPLATE } from './runview.js';
 import { isHostAvailable, listenEvents, request } from './host.js';
 import { alertDetails } from './modal.js';
@@ -59,11 +59,14 @@ function reportError(error)
     console.error(error && error.message ? error.message : error);
 }
 
+///注册自定义经典主题（Monokai / Dracula / Solarized 等），需在应用主题前执行
+defineColorThemes(monaco);
+
 ///应用配色主题：Monaco 全局主题 + body 标记（供界面层样式适配）
 function applyTheme(theme)
 {
     monaco.editor.setTheme(theme);
-    document.body.dataset.theme = theme === 'vs' ? 'light' : (theme === 'hc-black' ? 'hc' : 'dark');
+    document.body.dataset.theme = uiVariantFor(theme);
 }
 
 ///关于对话框：应用版本与 Qt / CEF / Chromium 等依赖库版本
@@ -573,6 +576,7 @@ const search = createSearchPanel(searchPanel, {
 });
 
 ///顶部常驻命令中心：输入框固定在菜单栏中央，Ctrl+P 搜文件、F1 执行命令
+///左侧后退/前进沿用活动分窗的导航栈
 const commandCenter = createCommandCenter({
     host: document.getElementById('menu-bar'),
     onOpenFile: (relPath) => session.openByRelPath(relPath),
@@ -580,6 +584,10 @@ const commandCenter = createCommandCenter({
     focusEditor: () => session.focus(),
     resolvePath: resolveAbsolutePath,
     getRecentFiles: readRecentFiles,
+    onGoBack: () => session.goBack(),
+    onGoForward: () => session.goForward(),
+    canGoBack: () => session.canGoBack(),
+    canGoForward: () => session.canGoForward(),
 });
 
 function switchSidebarPanel(panel)
@@ -799,6 +807,9 @@ function scheduleWorkspaceSave()
 session.onStateChanged(() =>
 {
     scheduleWorkspaceSave();
+
+    ///活动分窗或导航栈变化时刷新命令中心的后退/前进可用状态
+    commandCenter.refreshHistory();
 
     ///切换标签/文件后同步运行视图的当前文件
     const state = session.getState();

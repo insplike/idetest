@@ -988,6 +988,20 @@ export function createEditorSession(monaco, options = {})
 
         saveGroupView(group);
 
+        ///普通激活（点标签、从树/快速打开等）同样记入本分窗导航栈，
+        ///供顶部分窗的 后退/前进 使用；程序化导航期间由 suppressHistory 抑制
+        if(! suppressHistory && group.activeId && group.activeId !== id && docs.has(group.activeId))
+        {
+            const position = group.editor.getPosition();
+            group.backStack.push({
+                id: group.activeId,
+                line: position ? position.lineNumber : 1,
+                column: position ? position.column : 1,
+            });
+            group.forwardStack.length = 0;
+            updateHistoryButtons(group);
+        }
+
         group.activeId = id;
         showImage(group, next);
         showBinary(group, next);
@@ -2210,19 +2224,57 @@ export function createEditorSession(monaco, options = {})
         const targetLine = (Number(start.line) || 0) + 1;
         const targetColumn = (Number(start.character) || 0) + 1;
 
-        ///跳转前先记录来源位置，供 Alt+← 返回；新跳转会清空前进栈
+        ///跳转前先记录来源位置，供本窗 Alt+← 返回；新跳转会清空本窗前进栈
         if(doc.id !== target.id || position.lineNumber !== targetLine || position.column !== targetColumn)
         {
-            backStack.push({ id: doc.id, line: position.lineNumber, column: position.column });
-            forwardStack.length = 0;
+            group.backStack.push({ id: doc.id, line: position.lineNumber, column: position.column });
+            group.forwardStack.length = 0;
+            updateHistoryButtons(group);
         }
 
-        reveal(target, targetLine, targetColumn, undefined, group.id);
+        ///跳转本身已显式入栈，抑制 reveal 激活时的自动记录
+        suppressHistory = true;
+        try
+        {
+            reveal(target, targetLine, targetColumn, undefined, group.id);
+        }
+        finally
+        {
+            suppressHistory = false;
+        }
     }
 
-    ///------------- 导航历史：Alt+←/→ 在 Ctrl+点击 / F12 跳转之间前后移动 -------------
-    const backStack = [];
-    const forwardStack = [];
+    ///------------- 导航历史：每个分窗独立一栈，Alt+←/→ 在本窗跳转记录间移动 -------------
+
+    ///程序化导航（跳转/后退/前进）期间抑制 activate 自动入栈，避免重复记录
+    let suppressHistory = false;
+
+    ///按本分窗的导航栈刷新标签行后退/前进按钮的可用状态
+    function updateHistoryButtons(group)
+    {
+        const backBtn = group.element.querySelector('.group-back');
+        const forwardBtn = group.element.querySelector('.group-forward');
+        if(backBtn)
+        {
+            backBtn.disabled = group.backStack.length === 0;
+        }
+        if(forwardBtn)
+        {
+            forwardBtn.disabled = group.forwardStack.length === 0;
+        }
+    }
+
+    function canGoBack(groupId)
+    {
+        const group = groupById(groupId) || activeGroup();
+        return !! group && group.backStack.length > 0;
+    }
+
+    function canGoForward(groupId)
+    {
+        const group = groupById(groupId) || activeGroup();
+        return !! group && group.forwardStack.length > 0;
+    }
 
     function currentLocation(groupId)
     {
@@ -2237,12 +2289,18 @@ export function createEditorSession(monaco, options = {})
         return { id: doc.id, line: position.lineNumber, column: position.column };
     }
 
-    ///后退：回到上一次跳转前的位置
+    ///后退：在本分窗的导航栈里回到上一次跳转前的位置
     function goBack(groupId)
     {
-        while(backStack.length > 0)
+        const group = groupById(groupId) || activeGroup();
+        if(! group)
         {
-            const entry = backStack.pop();
+            return;
+        }
+
+        while(group.backStack.length > 0)
+        {
+            const entry = group.backStack.pop();
 
             ///目标标签已被关闭时丢弃该记录，继续往前找
             if(! docs.has(entry.id))
@@ -2250,36 +2308,66 @@ export function createEditorSession(monaco, options = {})
                 continue;
             }
 
-            const current = currentLocation(groupId);
+            const current = currentLocation(group.id);
             if(current)
             {
-                forwardStack.push(current);
+                group.forwardStack.push(current);
             }
 
-            reveal(docs.get(entry.id), entry.line, entry.column, undefined, groupId);
+            updateHistoryButtons(group);
+            notifyStateChanged();
+
+            ///后退/前进自身不再触发 activate 入栈
+            suppressHistory = true;
+            try
+            {
+                reveal(docs.get(entry.id), entry.line, entry.column, undefined, group.id);
+            }
+            finally
+            {
+                suppressHistory = false;
+            }
             return;
         }
     }
 
-    ///前进：回到后退前的位置
+    ///前进：回到本分窗后退前的位置
     function goForward(groupId)
     {
-        while(forwardStack.length > 0)
+        const group = groupById(groupId) || activeGroup();
+        if(! group)
         {
-            const entry = forwardStack.pop();
+            return;
+        }
+
+        while(group.forwardStack.length > 0)
+        {
+            const entry = group.forwardStack.pop();
 
             if(! docs.has(entry.id))
             {
                 continue;
             }
 
-            const current = currentLocation(groupId);
+            const current = currentLocation(group.id);
             if(current)
             {
-                backStack.push(current);
+                group.backStack.push(current);
             }
 
-            reveal(docs.get(entry.id), entry.line, entry.column, undefined, groupId);
+            updateHistoryButtons(group);
+            notifyStateChanged();
+
+            ///后退/前进自身不再触发 activate 入栈
+            suppressHistory = true;
+            try
+            {
+                reveal(docs.get(entry.id), entry.line, entry.column, undefined, group.id);
+            }
+            finally
+            {
+                suppressHistory = false;
+            }
             return;
         }
     }
@@ -2513,6 +2601,9 @@ export function createEditorSession(monaco, options = {})
             viewStates: new Map(),
             cursors: new Map(),
             disposables: [],
+            ///导航历史：每个分窗独立维护，Alt+←/→ 只在本窗内移动
+            backStack: [],
+            forwardStack: [],
         };
 
         element.classList.add('editor-group');
@@ -2665,6 +2756,9 @@ export function createEditorSession(monaco, options = {})
             forwardBtn.addEventListener('click', () => goForward(group.id));
         }
 
+        ///初始无历史记录：两个按钮均置灰
+        updateHistoryButtons(group);
+
         ///显示所有编辑器：列出本组已打开的标签，选中后在本组激活
         const tabsBtn = element.querySelector('.group-tabs');
         if(tabsBtn)
@@ -2805,21 +2899,12 @@ export function createEditorSession(monaco, options = {})
     }
 
     ///标签展示信息（含图片/二进制提示标签），供编辑器切换器使用
-    ///传入 groupId 时只列出该编辑组的标签，active 也取该组
+    ///始终列出所有已打开的文档；传入 groupId 时 active 取该组，选中后在该组激活
     function listTabs(groupId)
     {
-        const group = groupId ? groupById(groupId) : null;
-        const ids = group ? group.openIds : Array.from(docs.keys());
-
         const tabs = [];
-        ids.forEach((id) =>
+        docs.forEach((doc) =>
         {
-            const doc = docs.get(id);
-            if(! doc)
-            {
-                return;
-            }
-
             tabs.push({
                 id: doc.id,
                 name: doc.name,
@@ -2828,6 +2913,7 @@ export function createEditorSession(monaco, options = {})
             });
         });
 
+        const group = groupId ? groupById(groupId) : null;
         if(group)
         {
             return { tabs, active: group.activeId };
@@ -2934,6 +3020,8 @@ export function createEditorSession(monaco, options = {})
         listTabs,
         goBack,
         goForward,
+        canGoBack,
+        canGoForward,
         prevTab: () => stepTab(-1),
         nextTab: () => stepTab(1),
         restoreState,
