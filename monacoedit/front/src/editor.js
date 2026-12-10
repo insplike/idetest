@@ -104,20 +104,20 @@ export function createEditorSession(monaco, options = {})
     const resolveTabPath = options.resolvePath || null;
 
     const docs = new Map();
-    ///编辑组：第一个为主组，拆分后增加一个副组
+    ///编辑组：第一个为主组，拆分后增加副组
     const groups = [];
     let activeGroupId = null;
-    let splitDirection = null;
-    ///拆分布局下主组的占比（拖拽分隔条调整）
-    let splitRatio = 0.5;
-    ///分隔条元素与按帧合并的 layout 调度
-    let splitterEl = null;
+    ///布局树：叶子 { type:'leaf', groupId }，拆分节点 { type:'split', direction, ratio, children }
+    ///拆分节点可嵌套，children 顺序即视觉顺序（row 左到右 / column 上到下）
+    let layoutRoot = null;
+    ///按帧合并的 layout 调度
     let splitLayoutFrame = 0;
     let groupSeq = 0;
     let untitledSeq = 0;
     let stateListener = null;
-    let contentListener = null;
-    let activeDocListener = null;
+    ///内容/活动文档可能有多个消费者（Markdown 预览、符号面板），用集合分别通知
+    const contentListeners = new Set();
+    const activeDocListeners = new Set();
     let restoring = false;
     ///Lua 语言服务桥（由 main.js 注入）
     let lsp = null;
@@ -181,40 +181,36 @@ export function createEditorSession(monaco, options = {})
         }
     }
 
-    ///活动文件切换（供 Markdown 预览等旁路视图刷新）
+    ///活动文件切换（供 Markdown 预览、符号面板等旁路视图刷新）
     function notifyActiveDocChanged()
     {
-        if(! activeDocListener)
+        activeDocListeners.forEach((listener) =>
         {
-            return;
-        }
-
-        try
-        {
-            activeDocListener();
-        }
-        catch(error)
-        {
-            warn(error);
-        }
+            try
+            {
+                listener();
+            }
+            catch(error)
+            {
+                warn(error);
+            }
+        });
     }
 
-    ///任意模型内容变化（Markdown 预览据此刷新）
+    ///任意模型内容变化（Markdown 预览、符号面板据此刷新）
     function notifyContentChanged()
     {
-        if(! contentListener)
+        contentListeners.forEach((listener) =>
         {
-            return;
-        }
-
-        try
-        {
-            contentListener();
-        }
-        catch(error)
-        {
-            warn(error);
-        }
+            try
+            {
+                listener();
+            }
+            catch(error)
+            {
+                warn(error);
+            }
+        });
     }
 
     ///------------- 语言服务 -------------
@@ -595,7 +591,159 @@ export function createEditorSession(monaco, options = {})
         notifyStateChanged();
     }
 
-    ///两组布局：方向决定 DOM 顺序的视觉排列
+    ///------------- 布局树 -------------
+
+    function leafNode(groupId)
+    {
+        return { type: 'leaf', groupId };
+    }
+
+    ///在布局树中查找包含指定编辑组的叶子
+    function findLeaf(node, groupId)
+    {
+        if(! node)
+        {
+            return null;
+        }
+
+        if(node.type === 'leaf')
+        {
+            return node.groupId === groupId ? node : null;
+        }
+
+        for(const child of node.children)
+        {
+            const hit = findLeaf(child, groupId);
+            if(hit)
+            {
+                return hit;
+            }
+        }
+
+        return null;
+    }
+
+    ///用新节点替换树中的目标叶子，返回替换后的根节点
+    function replaceLeaf(node, target, replacement)
+    {
+        if(! node || node === target)
+        {
+            return replacement;
+        }
+
+        if(node.type === 'split')
+        {
+            node.children = node.children.map((child) => replaceLeaf(child, target, replacement));
+        }
+
+        return node;
+    }
+
+    ///从布局树中移除编辑组；只剩一个子节点的拆分折叠为该子节点
+    function removeLeaf(node, groupId)
+    {
+        if(! node)
+        {
+            return null;
+        }
+
+        if(node.type === 'leaf')
+        {
+            return node.groupId === groupId ? null : node;
+        }
+
+        const children = [];
+        node.children.forEach((child) =>
+        {
+            const next = removeLeaf(child, groupId);
+            if(next)
+            {
+                children.push(next);
+            }
+        });
+
+        if(children.length === 0)
+        {
+            return null;
+        }
+
+        if(children.length === 1)
+        {
+            return children[0];
+        }
+
+        node.children = children;
+        return node;
+    }
+
+    ///按视觉顺序列出布局树中的编辑组 id
+    function leafGroupIds(node, out = [])
+    {
+        if(! node)
+        {
+            return out;
+        }
+
+        if(node.type === 'leaf')
+        {
+            out.push(node.groupId);
+            return out;
+        }
+
+        node.children.forEach((child) => leafGroupIds(child, out));
+        return out;
+    }
+
+    ///相邻编辑组：关闭某组时把标签并入它，优先左右/上下相邻的组
+    function neighborGroup(group)
+    {
+        const order = leafGroupIds(layoutRoot);
+        const index = order.indexOf(group.id);
+        const candidates = [];
+
+        if(index >= 0)
+        {
+            if(order[index + 1])
+            {
+                candidates.push(order[index + 1]);
+            }
+
+            if(index > 0)
+            {
+                candidates.push(order[index - 1]);
+            }
+        }
+
+        order.forEach((id) =>
+        {
+            if(id !== group.id && candidates.indexOf(id) < 0)
+            {
+                candidates.push(id);
+            }
+        });
+
+        return groupById(candidates[0]) || primaryGroup();
+    }
+
+    ///布局树缺失时的兜底：主组单列或所有组横向均分
+    function buildDefaultLayout()
+    {
+        if(groups.length < 2)
+        {
+            return groups[0] ? leafNode(groups[0].id) : null;
+        }
+
+        return {
+            type: 'split',
+            direction: 'row',
+            ratio: 1 / groups.length,
+            children: groups.map((group) => leafNode(group.id)),
+        };
+    }
+
+    ///------------- 布局渲染 -------------
+
+    ///刷新分窗按钮/整体标记，并按布局树重建 DOM
     function applyLayout()
     {
         if(! groupsRoot)
@@ -606,80 +754,92 @@ export function createEditorSession(monaco, options = {})
         const split = groups.length > 1;
         groupsRoot.classList.toggle('is-split', split);
 
-        if(split && splitDirection)
+        ///主组的关闭分窗按钮只在拆分时显示（副组随分组创建/销毁）
+        groups.forEach((group) =>
         {
-            groupsRoot.dataset.layout = splitDirection;
-        }
-        else
-        {
-            delete groupsRoot.dataset.layout;
-        }
-
-        ensureSplitter();
-        applySplitRatio();
-    }
-
-    ///主组按占比分配宽/高，其余组均分剩余空间
-    function applySplitRatio()
-    {
-        if(groups.length < 2)
-        {
-            groups.forEach((group) =>
+            const btn = group.element.querySelector('.group-unsplit');
+            if(btn)
             {
-                group.element.style.flex = '';
-            });
-            return;
-        }
-
-        groups[0].element.style.flex = `0 0 ${(splitRatio * 100).toFixed(3)}%`;
-        groups.slice(1).forEach((group) =>
-        {
-            group.element.style.flex = '1 1 0';
-        });
-    }
-
-    ///保证拆分时主组与副组之间存在可拖拽的分隔条
-    function ensureSplitter()
-    {
-        if(! groupsRoot || groups.length < 2)
-        {
-            if(splitterEl)
-            {
-                splitterEl.remove();
-                splitterEl = null;
+                btn.hidden = ! split;
             }
-            return;
+        });
+
+        ///布局树缺失或与编辑组集合不一致时重建，避免有组没有落点
+        if(groups.length === 0)
+        {
+            layoutRoot = null;
+        }
+        else if(! layoutRoot || groups.some((group) => ! findLeaf(layoutRoot, group.id)))
+        {
+            layoutRoot = buildDefaultLayout();
         }
 
-        if(! splitterEl)
-        {
-            splitterEl = document.createElement('div');
-            splitterEl.className = 'group-splitter';
-            splitterEl.addEventListener('pointerdown', startSplitDrag);
-        }
+        const rootEl = layoutRoot ? renderLayoutNode(layoutRoot) : null;
+        groupsRoot.replaceChildren(...(rootEl ? [rootEl] : []));
 
-        ///拆分布局只有两组：分隔条保持在两者之间
-        const secondary = groups[1].element;
-        if(splitterEl.nextElementSibling !== secondary)
+        ///根节点直接是编辑组时铺满整个容器
+        if(rootEl && rootEl.classList.contains('editor-group'))
         {
-            secondary.before(splitterEl);
+            rootEl.style.flex = '';
         }
     }
 
-    ///拖拽分隔条：按指针在容器内的位置计算主组占比
-    function startSplitDrag(event)
+    ///按布局树渲染：拆分节点是 flex 容器，叶子直接复用编辑组元素
+    function renderLayoutNode(node)
     {
-        if(event.button !== 0 || ! groupsRoot || groups.length < 2)
+        if(node.type === 'leaf')
+        {
+            const group = groupById(node.groupId);
+            return group ? group.element : null;
+        }
+
+        const container = document.createElement('div');
+        container.className = 'editor-split';
+        container.dataset.direction = node.direction;
+
+        const children = node.children.map((child) => renderLayoutNode(child)).filter(Boolean);
+        if(children.length === 1)
+        {
+            return children[0];
+        }
+
+        children.forEach((childEl, index) =>
+        {
+            if(index > 0)
+            {
+                container.appendChild(createSplitter(node, container));
+            }
+
+            ///首个子节点按比例占位，其余均分剩余空间
+            childEl.style.flex = index === 0 ? `0 0 ${(node.ratio * 100).toFixed(3)}%` : '1 1 0';
+            container.appendChild(childEl);
+        });
+
+        return container;
+    }
+
+    ///为拆分节点创建分隔条：拖拽只调整该节点两个子节点的占比
+    function createSplitter(node, container)
+    {
+        const splitter = document.createElement('div');
+        splitter.className = 'group-splitter';
+        splitter.dataset.axis = node.direction === 'row' ? 'col' : 'row';
+        splitter.addEventListener('pointerdown', (event) => startSplitDrag(event, node, container, splitter));
+        return splitter;
+    }
+
+    ///拖拽分隔条：按指针在该容器内的位置计算首个子节点占比
+    function startSplitDrag(event, node, container, splitter)
+    {
+        if(event.button !== 0 || ! container)
         {
             return;
         }
 
         event.preventDefault();
 
-        const rect = groupsRoot.getBoundingClientRect();
-        const horizontal = splitDirection === 'left' || splitDirection === 'right';
-        ///left/up 为主组位于右侧/底部（row-reverse / column-reverse）
-        const reversed = splitDirection === 'left' || splitDirection === 'up';
+        const rect = container.getBoundingClientRect();
+        const horizontal = node.direction === 'row';
         const size = horizontal ? rect.width : rect.height;
         if(size <= 0)
         {
@@ -688,38 +848,45 @@ export function createEditorSession(monaco, options = {})
 
         ///两侧至少保留 120px，避免把某一组拖到不可用
         const minRatio = Math.min(0.45, 120 / size);
-        splitterEl.setPointerCapture(event.pointerId);
+        splitter.setPointerCapture(event.pointerId);
         document.body.style.cursor = horizontal ? 'col-resize' : 'row-resize';
+
+        const first = container.firstElementChild;
 
         const onMove = (moveEvent) =>
         {
             const position = horizontal
                 ? moveEvent.clientX - rect.left
                 : moveEvent.clientY - rect.top;
-            const ratio = (reversed ? size - position : position) / size;
-            splitRatio = Math.min(1 - minRatio, Math.max(minRatio, ratio));
-            applySplitRatio();
+            node.ratio = Math.min(1 - minRatio, Math.max(minRatio, position / size));
+
+            if(first)
+            {
+                first.style.flex = `0 0 ${(node.ratio * 100).toFixed(3)}%`;
+            }
+
             scheduleLayoutAll();
         };
 
         const onEnd = () =>
         {
-            splitterEl.removeEventListener('pointermove', onMove);
-            splitterEl.removeEventListener('pointerup', onEnd);
-            splitterEl.removeEventListener('pointercancel', onEnd);
+            splitter.removeEventListener('pointermove', onMove);
+            splitter.removeEventListener('pointerup', onEnd);
+            splitter.removeEventListener('pointercancel', onEnd);
 
-            if(splitterEl.hasPointerCapture(event.pointerId))
+            if(splitter.hasPointerCapture(event.pointerId))
             {
-                splitterEl.releasePointerCapture(event.pointerId);
+                splitter.releasePointerCapture(event.pointerId);
             }
 
             document.body.style.cursor = '';
             layoutAll();
+            notifyStateChanged();
         };
 
-        splitterEl.addEventListener('pointermove', onMove);
-        splitterEl.addEventListener('pointerup', onEnd);
-        splitterEl.addEventListener('pointercancel', onEnd);
+        splitter.addEventListener('pointermove', onMove);
+        splitter.addEventListener('pointerup', onEnd);
+        splitter.addEventListener('pointercancel', onEnd);
     }
 
     ///拖拽过程中按帧合并 Monaco layout，避免高频重排
@@ -1264,7 +1431,8 @@ export function createEditorSession(monaco, options = {})
     }
 
     ///从单个编辑组移除标签；若移走的是活动标签，按邻近规则切换
-    function removeFromGroup(group, id)
+    ///collapse=false 时组被关空也不解散：批量关闭由调用方在结束后统一收拢分窗
+    function removeFromGroup(group, id, collapse = true)
     {
         const index = group.openIds.indexOf(id);
         if(index < 0)
@@ -1286,9 +1454,13 @@ export function createEditorSession(monaco, options = {})
             {
                 activate(nextId, group.id);
             }
-            else
+            else if(collapse)
             {
                 handleEmptyGroup(group);
+            }
+            else
+            {
+                renderTabs(group);
             }
         }
         else
@@ -1297,7 +1469,7 @@ export function createEditorSession(monaco, options = {})
         }
     }
 
-    ///解散一个编辑组：分屏时销毁该组，标签并到留存的主组
+    ///解散一个编辑组：分屏时销毁该组，标签并到相邻的编辑组
     function collapseGroup(group)
     {
         if(groups.length < 2)
@@ -1305,46 +1477,47 @@ export function createEditorSession(monaco, options = {})
             return false;
         }
 
-        const main = groups[0];
-
-        ///主组不能销毁：把副组的标签并进主组，再移除副组，分屏随之结束
-        if(group === main)
+        const target = neighborGroup(group);
+        if(! target || target === group)
         {
-            const secondary = groups[1];
-            const active = secondary.activeId;
-
-            secondary.openIds.forEach((id) =>
-            {
-                if(main.openIds.indexOf(id) < 0)
-                {
-                    main.openIds.push(id);
-                }
-            });
-
-            main.activeId = active && docs.has(active) ? active : (main.openIds[0] || null);
-            main.welcomeDismissed = false;
-            removeGroup(secondary);
-
-            if(main.activeId)
-            {
-                activate(main.activeId, main.id);
-            }
-            else
-            {
-                renderTabs(main);
-                updateBreadcrumb(main);
-                updateTitle();
-                notifyActiveDocChanged();
-                notifyStateChanged();
-            }
-
-            return true;
+            return false;
         }
 
-        ///副组直接销毁，主组保持原状
-        main.welcomeDismissed = false;
+        ///标签并入相邻组后销毁当前组，布局树随之折叠
+        group.openIds.forEach((id) =>
+        {
+            if(target.openIds.indexOf(id) < 0)
+            {
+                target.openIds.push(id);
+            }
+        });
+
+        if(group.activeId && docs.has(group.activeId))
+        {
+            target.activeId = group.activeId;
+        }
+
+        if(! target.activeId)
+        {
+            target.activeId = target.openIds[0] || null;
+        }
+
+        target.welcomeDismissed = false;
         removeGroup(group);
-        renderTabs(main);
+
+        if(target.activeId)
+        {
+            activate(target.activeId, target.id);
+        }
+        else
+        {
+            renderTabs(target);
+            updateBreadcrumb(target);
+            updateTitle();
+            notifyActiveDocChanged();
+            notifyStateChanged();
+        }
+
         return true;
     }
 
@@ -1372,14 +1545,16 @@ export function createEditorSession(monaco, options = {})
 
     ///关闭标签：脏文档先确认，关掉最后一个时自动补一个空白标签
     ///同一文档在多个组打开时，只在最后一个组关闭时销毁模型
-    async function close(id, groupId)
+    ///返回是否真的执行了关闭：标签不存在或用户取消确认时为 false
+    async function close(id, groupId, options = {})
     {
+        const collapse = options.collapse !== false;
         ///显式指定了编辑组时不再回退到活动组：组可能已在关闭过程中被合并掉
         const group = groupId ? groupById(groupId) : activeGroup();
         const doc = docs.get(id);
         if(! group || ! doc)
         {
-            return;
+            return false;
         }
 
         const lastOccurrence = ! isOpenElsewhere(id, group.id);
@@ -1393,11 +1568,11 @@ export function createEditorSession(monaco, options = {})
 
             if(! confirmed)
             {
-                return;
+                return false;
             }
         }
 
-        removeFromGroup(group, id);
+        removeFromGroup(group, id, collapse);
 
         ///源文件关闭时连带关闭它在所有编辑组里的预览标签
         if(lastOccurrence)
@@ -1410,7 +1585,7 @@ export function createEditorSession(monaco, options = {})
                 {
                     if(item.openIds.indexOf(previewId) >= 0)
                     {
-                        removeFromGroup(item, previewId);
+                        removeFromGroup(item, previewId, collapse);
                     }
                 });
                 docs.delete(previewId);
@@ -1447,6 +1622,7 @@ export function createEditorSession(monaco, options = {})
         renderTabs(group);
         notifyActiveDocChanged();
         notifyStateChanged();
+        return true;
     }
 
     ///关闭除指定标签外的其它标签
@@ -1473,27 +1649,91 @@ export function createEditorSession(monaco, options = {})
         }
     }
 
-    ///关闭当前组全部标签（关掉最后一个后回到欢迎页，不再补空白标签）
-    async function closeAll(groupId)
+    ///批量关闭结束：收拢空分窗，必要时把剩余标签并回相邻组
+    function finishBatchClose()
     {
-        const group = groupById(groupId) || activeGroup();
-        if(! group)
+        ///恢复工作区期间不收拢，避免与恢复过程互相干扰
+        if(restoring)
         {
             return;
         }
 
-        for(const docId of group.openIds.slice())
+        let collapsed = true;
+        while(collapsed && groups.length > 1)
         {
-            if(groups.indexOf(group) < 0)
+            collapsed = false;
+
+            for(const group of groups.slice())
+            {
+                if(group.openIds.length === 0)
+                {
+                    handleEmptyGroup(group);
+                    collapsed = true;
+                    break;
+                }
+            }
+        }
+
+        const main = groups[0];
+        if(main && main.openIds.length === 0)
+        {
+            handleEmptyGroup(main);
+        }
+    }
+
+    ///关闭全部标签：指定分组时只关该组；未指定（如关闭目录）时关闭所有分窗
+    async function closeAll(groupId)
+    {
+        if(groupId)
+        {
+            const group = groupById(groupId);
+            if(! group)
             {
                 return;
             }
 
-            if(docs.has(docId))
+            for(const docId of group.openIds.slice())
             {
-                await close(docId, group.id);
+                if(groups.indexOf(group) < 0)
+                {
+                    return;
+                }
+
+                if(docs.has(docId))
+                {
+                    await close(docId, group.id);
+                }
+            }
+
+            return;
+        }
+
+        ///按文档 id 收集目标：同一文档可能同时打开在多个分窗
+        const ids = new Set();
+        groups.forEach((group) =>
+        {
+            group.openIds.forEach((id) => ids.add(id));
+        });
+
+        for(const id of ids)
+        {
+            ///关到所有分窗都不再持有该文档为止：批量期间禁用分组合并，
+            ///每次成功关闭都会真实减少一处持有，不会被合并回来的标签干扰
+            while(groups.some((group) => group.openIds.indexOf(id) >= 0))
+            {
+                const holder = groups.find((group) => group.openIds.indexOf(id) >= 0);
+                const closed = await close(id, holder.id, { collapse: false });
+
+                ///用户取消了脏文档确认：跳过该文档，继续关闭其余文档
+                if(! closed)
+                {
+                    break;
+                }
             }
         }
+
+        ///全部关完后统一收拢空分窗并回到欢迎页
+        finishBatchClose();
     }
 
     ///文件被重命名后同步标签：旧路径标签切换到新路径
@@ -1674,6 +1914,7 @@ export function createEditorSession(monaco, options = {})
             + `<button class="tab-list-btn group-back" type="button" aria-label="后退" data-tip="后退 (Alt+←)">${ICON_BACK}</button>`
             + `<button class="tab-list-btn group-forward" type="button" aria-label="前进" data-tip="前进 (Alt+→)">${ICON_FORWARD}</button>`
             + '<div class="tab-bar"></div>'
+            + `<button class="tab-list-btn run-btn" type="button" aria-label="运行当前文件 (F5)" data-tip="运行当前文件 (F5)">▶</button>`
             + `<button class="tab-list-btn group-tabs" type="button" aria-label="显示所有编辑器" data-tip="显示所有编辑器">${ICON_ALL_EDITORS}</button>`
             + `<button class="tab-list-btn group-unsplit" type="button" aria-label="关闭分窗" data-tip="关闭分窗">${ICON_CLOSE_SPLIT}</button>`
             + '</div>'
@@ -1683,20 +1924,12 @@ export function createEditorSession(monaco, options = {})
             + '<div class="markdown-preview" hidden></div>'
             + '</div></div>';
 
-        if(groupsRoot)
-        {
-            groupsRoot.appendChild(element);
-        }
-
         const group = setupGroup(element, {
             tabBarEl: element.querySelector('.tab-bar'),
             breadcrumbEl: element.querySelector('.breadcrumb'),
             hostEl: element.querySelector('.editor-host'),
             previewEl: element.querySelector('.markdown-preview'),
         });
-
-        const unsplitBtn = element.querySelector('.group-unsplit');
-        unsplitBtn.addEventListener('click', () => unsplit());
 
         return group;
     }
@@ -1710,15 +1943,23 @@ export function createEditorSession(monaco, options = {})
             return;
         }
 
+        ///先算出消失后应接管的相邻组，再真正移除
+        const wasActive = activeGroupId === group.id;
+        const fallback = wasActive ? neighborGroup(group) : null;
+
         groups.splice(index, 1);
         group.disposables.forEach((disposable) => disposable.dispose());
         group.editor.dispose();
         group.element.remove();
 
-        if(activeGroupId === group.id)
+        ///布局树同步移除该叶子，孤立的拆分节点自动折叠
+        layoutRoot = removeLeaf(layoutRoot, group.id);
+
+        if(wasActive)
         {
-            const next = groups[0];
-            activeGroupId = next ? next.id : null;
+            activeGroupId = fallback && groupById(fallback.id)
+                ? fallback.id
+                : (groups[0] ? groups[0].id : null);
             updateGroupActiveClass();
             const doc = activeDoc();
             if(doc)
@@ -1728,46 +1969,44 @@ export function createEditorSession(monaco, options = {})
             }
         }
 
-        if(groups.length < 2)
-        {
-            splitDirection = null;
-        }
-
         applyLayout();
         notifyActiveDocChanged();
         notifyStateChanged();
     }
 
-    ///拆分编辑器：首次拆出副组，已拆分时只调整方向
+    ///拆分编辑器：以当前组为基准新建副组，已拆分时形成嵌套布局
     function splitEditor(direction, docId, sourceGroupId)
     {
         const dir = SPLIT_DIRECTIONS.indexOf(direction) >= 0 ? direction : 'right';
         const source = groupById(sourceGroupId) || activeGroup();
-
-        ///已经拆分：调整方向，并把目标文档复制到副组
-        if(groups.length > 1)
+        if(! source)
         {
-            splitDirection = dir;
-            applyLayout();
-
-            const secondary = groups[1];
-            const id = docId || (source ? source.activeId : null);
-            if(id && docs.has(id))
-            {
-                activate(id, secondary.id);
-            }
-
-            layoutAll();
-            notifyStateChanged();
             return;
         }
 
-        const targetId = docId || (source ? source.activeId : null);
+        const sourceNode = findLeaf(layoutRoot, source.id);
+        if(! sourceNode)
+        {
+            return;
+        }
+
+        const targetId = docId || source.activeId || null;
         const secondary = createSecondaryGroup();
         groups.push(secondary);
-        ///新拆分布局从均分开始
-        splitRatio = 0.5;
-        splitDirection = dir;
+
+        ///方向决定新组在视觉上的位置：left/up 放在源组之前
+        const horizontal = dir === 'left' || dir === 'right';
+        const before = dir === 'left' || dir === 'up';
+        const node = {
+            type: 'split',
+            direction: horizontal ? 'row' : 'column',
+            ratio: 0.5,
+            children: before
+                ? [leafNode(secondary.id), sourceNode]
+                : [sourceNode, leafNode(secondary.id)],
+        };
+        layoutRoot = replaceLeaf(layoutRoot, sourceNode, node);
+
         applyLayout();
         updateGroupActiveClass();
 
@@ -1787,32 +2026,41 @@ export function createEditorSession(monaco, options = {})
         notifyStateChanged();
     }
 
-    ///合并副组：标签并回主组后销毁副组
-    function unsplit()
+    ///关闭分窗：指定组时只关该组（标签并入相邻组）；未指定时全部并回主组
+    function unsplit(groupId)
     {
         if(groups.length < 2)
         {
             return;
         }
 
-        const main = groups[0];
-        const secondary = groups[groups.length - 1];
-        const secondaryActive = secondary.activeId;
-
-        secondary.openIds.forEach((id) =>
+        const group = groupById(groupId);
+        if(group && group !== primaryGroup())
         {
-            if(main.openIds.indexOf(id) < 0)
-            {
-                main.openIds.push(id);
-            }
-        });
-
-        if(! main.activeId && secondaryActive)
-        {
-            main.activeId = secondaryActive;
+            collapseGroup(group);
+            return;
         }
 
-        removeGroup(secondary);
+        const main = primaryGroup();
+        groups.filter((item) => item !== main).forEach((secondary) =>
+        {
+            const secondaryActive = secondary.activeId;
+
+            secondary.openIds.forEach((id) =>
+            {
+                if(main.openIds.indexOf(id) < 0)
+                {
+                    main.openIds.push(id);
+                }
+            });
+
+            if(! main.activeId && secondaryActive)
+            {
+                main.activeId = secondaryActive;
+            }
+
+            removeGroup(secondary);
+        });
 
         const targetId = main.activeId || main.openIds[0];
         if(targetId && docs.has(targetId))
@@ -1899,6 +2147,50 @@ export function createEditorSession(monaco, options = {})
 
     ///------------- 工作区状态 -------------
 
+    ///把布局树转成可持久化的紧凑结构（叶子用编辑组下标代替运行时 id）
+    function snapshotLayout(node)
+    {
+        if(! node)
+        {
+            return null;
+        }
+
+        if(node.type === 'leaf')
+        {
+            const index = groups.findIndex((group) => group.id === node.groupId);
+            return index >= 0 ? { type: 'leaf', index } : null;
+        }
+
+        const children = node.children.map((child) => snapshotLayout(child)).filter(Boolean);
+        if(children.length === 0)
+        {
+            return null;
+        }
+
+        if(children.length === 1)
+        {
+            return children[0];
+        }
+
+        return {
+            type: 'split',
+            direction: node.direction === 'column' ? 'column' : 'row',
+            ratio: node.ratio,
+            children,
+        };
+    }
+
+    ///旧版宿主只认单方向字段：按根节点方向给个近似值
+    function legacySplitDirection()
+    {
+        if(groups.length < 2 || ! layoutRoot || layoutRoot.type !== 'split')
+        {
+            return null;
+        }
+
+        return layoutRoot.direction === 'column' ? 'down' : 'right';
+    }
+
     ///导出各组标签与光标快照，供工作区记忆保存
     function getState()
     {
@@ -1947,7 +2239,8 @@ export function createEditorSession(monaco, options = {})
             tabs: focusedState.tabs,
             active: focusedState.active,
             groups: groupStates,
-            layout: groups.length > 1 ? splitDirection : null,
+            layoutTree: groups.length > 1 ? snapshotLayout(layoutRoot) : null,
+            layout: legacySplitDirection(),
             activeGroup: focusedIndex,
         };
     }
@@ -1999,19 +2292,116 @@ export function createEditorSession(monaco, options = {})
     ///恢复完成后清理没有恢复出任何标签的副组
     function pruneRestore()
     {
-        if(groups.length < 2)
+        groups.slice().forEach((group) =>
+        {
+            if(group !== primaryGroup() && group.openIds.length === 0)
+            {
+                removeGroup(group);
+            }
+        });
+    }
+
+    ///把持久化的布局树叶子下标映射成新编辑组 id；无效叶子丢弃
+    function remapLayoutTree(node, groupByIdx)
+    {
+        if(! node)
+        {
+            return null;
+        }
+
+        if(node.type === 'leaf')
+        {
+            const group = groupByIdx[Number(node.index)];
+            return group ? leafNode(group.id) : null;
+        }
+
+        const children = (node.children || [])
+            .map((child) => remapLayoutTree(child, groupByIdx))
+            .filter(Boolean);
+
+        if(children.length === 0)
+        {
+            return null;
+        }
+
+        if(children.length === 1)
+        {
+            return children[0];
+        }
+
+        const ratio = Number(node.ratio);
+        return {
+            type: 'split',
+            direction: node.direction === 'column' ? 'column' : 'row',
+            ratio: Number.isFinite(ratio) ? Math.min(0.9, Math.max(0.1, ratio)) : 0.5,
+            children,
+        };
+    }
+
+    ///按布局树创建编辑组并恢复各组的标签，返回下标到编辑组的映射
+    async function restoreGroupsFromTree(groupStates, tree)
+    {
+        const groupByIdx = [primaryGroup()];
+
+        for(let i = 1; i < groupStates.length; ++i)
+        {
+            const group = createSecondaryGroup();
+            groups.push(group);
+            groupByIdx.push(group);
+        }
+
+        layoutRoot = remapLayoutTree(tree, groupByIdx) || leafNode(groupByIdx[0].id);
+        applyLayout();
+
+        for(let i = 0; i < groupStates.length; ++i)
+        {
+            await restoreGroup(groupByIdx[i], groupStates[i]);
+        }
+
+        return groupByIdx;
+    }
+
+    ///恢复前回到单组空视图：再次打开同一工程/切换工程时避免分窗与标签叠加
+    ///文档模型保留在 docs 中，恢复时同路径会复用，不会丢失未保存内容
+    function resetForRestore()
+    {
+        groups.slice().forEach((group) =>
+        {
+            if(group !== primaryGroup())
+            {
+                removeGroup(group);
+            }
+        });
+
+        const main = primaryGroup();
+        if(! main)
         {
             return;
         }
 
-        const secondary = groups[1];
-        if(secondary.openIds.length === 0)
-        {
-            removeGroup(secondary);
-        }
+        main.openIds = [];
+        main.activeId = null;
+        main.editor.setModel(null);
+        main.viewStates.clear();
+        main.cursors.clear();
+        main.backStack.length = 0;
+        main.forwardStack.length = 0;
+        main.welcomeDismissed = false;
+        main.welcomeActive = false;
+        showImage(main, null);
+        showBinary(main, null);
+
+        layoutRoot = leafNode(main.id);
+        activeGroupId = main.id;
+        applyLayout();
+        updateGroupActiveClass();
+        renderTabs(main);
+        updateBreadcrumb(main);
+        updateTitle();
+        notifyActiveDocChanged();
     }
 
-    ///按工作区记忆恢复标签；优先使用分组信息，旧数据退回单组
+    ///按工作区记忆恢复标签；优先使用布局树，旧数据退回单方向拆分
     async function restoreState(state)
     {
         const groupStates = Array.isArray(state && state.groups) && state.groups.length > 0
@@ -2028,18 +2418,34 @@ export function createEditorSession(monaco, options = {})
 
         try
         {
-            if(groupStates.length > 1 && groups.length < 2)
+            ///先清空现有分窗视图，保证恢复结果只由工作区记忆决定
+            resetForRestore();
+
+            const tree = state && state.layoutTree && typeof state.layoutTree === 'object'
+                ? state.layoutTree
+                : null;
+
+            let restoreGroups = groups;
+
+            if(tree && groupStates.length > 1)
             {
-                splitEditor(state.layout || 'right', null, primaryGroup().id);
+                restoreGroups = await restoreGroupsFromTree(groupStates, tree);
+            }
+            else
+            {
+                if(groupStates.length > 1 && groups.length < 2)
+                {
+                    splitEditor(state.layout || 'right', null, primaryGroup().id);
+                }
+
+                for(let i = 0; i < groupStates.length && i < groups.length; ++i)
+                {
+                    await restoreGroup(groups[i], groupStates[i]);
+                }
             }
 
-            for(let i = 0; i < groupStates.length && i < groups.length; ++i)
-            {
-                await restoreGroup(groups[i], groupStates[i]);
-            }
-
-            const index = Math.max(0, Math.min(Number(state.activeGroup) || 0, groups.length - 1));
-            const focus = groups[index];
+            const index = Math.max(0, Math.min(Number(state.activeGroup) || 0, restoreGroups.length - 1));
+            const focus = restoreGroups[index];
             if(focus && focus.activeId)
             {
                 activate(focus.activeId, focus.id);
@@ -2114,16 +2520,16 @@ export function createEditorSession(monaco, options = {})
         stateListener = listener;
     }
 
-    ///注册内容变化监听（Markdown 预览用）
+    ///注册内容变化监听（Markdown 预览 / 符号面板可同时注册）
     function onDidChangeContent(listener)
     {
-        contentListener = listener;
+        contentListeners.add(listener);
     }
 
-    ///注册活动文件变化监听（Markdown 预览 / 符号面板用）
+    ///注册活动文件变化监听（Markdown 预览 / 符号面板可同时注册）
     function onDidChangeActiveDoc(listener)
     {
-        activeDocListener = listener;
+        activeDocListeners.add(listener);
     }
 
     ///------------- 光标与定义跳转 -------------
@@ -2768,6 +3174,13 @@ export function createEditorSession(monaco, options = {})
                 onSelect: (id) => activate(id, group.id),
             });
             group.disposables.push({ dispose: picker.destroy });
+        }
+
+        ///关闭分窗：每个组只关闭自己所在的分窗
+        const unsplitBtn = element.querySelector('.group-unsplit');
+        if(unsplitBtn)
+        {
+            unsplitBtn.addEventListener('click', () => unsplit(group.id));
         }
 
         ///编辑器获得焦点即视为该组成为活动组

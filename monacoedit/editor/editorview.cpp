@@ -1643,6 +1643,17 @@ void EditorView::handleWorkspaceSave(qint64 queryId, bool persistent, const QVar
         state.remove(QStringLiteral("layout"));
     }
 
+    ///嵌套布局树：前端按原样保存，恢复时据此重建任意层级的拆分与比例
+    const QJsonValue layoutTree = input.value(QStringLiteral("layoutTree"));
+    if(layoutTree.isObject())
+    {
+        state.insert(QStringLiteral("layoutTree"), layoutTree);
+    }
+    else
+    {
+        state.remove(QStringLiteral("layoutTree"));
+    }
+
     if(input.contains(QStringLiteral("activeGroup")))
     {
         state.insert(QStringLiteral("activeGroup"), input.value(QStringLiteral("activeGroup")).toInt());

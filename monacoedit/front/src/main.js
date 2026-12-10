@@ -150,6 +150,9 @@ root.innerHTML = '<div class="menu-bar" id="menu-bar"></div>'
     + '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor">'
     + '<path d="M3 3.5h10V5H3zM3 7h10v1.5H3zM3 10.5h10V12H3z"/>'
     + '</svg></button>'
+    + '<button class="tab-list-btn group-unsplit" type="button" aria-label="关闭分窗" data-tip="关闭分窗" hidden>'
+    + '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">'
+    + '<path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg></button>'
     + '</div>'
     + '<div class="breadcrumb" id="breadcrumb"></div>'
     + '<div class="editor-body">'
@@ -177,11 +180,27 @@ const runState = { running: false };
 ///侧栏宽度/隐藏状态挂在 workspace 上，root 现在是外层壳
 const workspaceEl = document.getElementById('workspace');
 
+///打开工程文件夹：先把当前工作区落盘，切换工程不丢最新布局
+function openFolderDialog()
+{
+    flushWorkspaceSave()
+        .then(() => request('project.openDialog'))
+        .catch(reportError);
+}
+
+///关闭工程：先把当前工作区落盘，再让宿主关闭
+function closeProject()
+{
+    flushWorkspaceSave()
+        .then(() => request('project.close'))
+        .catch(reportError);
+}
+
 ///顶部菜单：文件（含最近目录）/ 视图；原生菜单栏已在宿主侧隐藏
 createMenuBar(document.getElementById('menu-bar'), {
     onOpenFile: () => session.open().catch(reportError),
-    onOpenFolder: () => request('project.openDialog').catch(reportError),
-    onCloseProject: () => request('project.close').catch(reportError),
+    onOpenFolder: () => openFolderDialog(),
+    onCloseProject: () => closeProject(),
     isProjectOpen: () => !! currentProject,
     onSave: () => session.save().catch(reportError),
     onSaveAs: () => session.saveAs().catch(reportError),
@@ -224,7 +243,7 @@ session = createEditorSession(monaco, {
         }
         else if(action === 'openFolder')
         {
-            request('project.openDialog').catch(reportError);
+            openFolderDialog();
         }
         else if(action === 'search')
         {
@@ -297,17 +316,61 @@ async function openLaunchConfig()
 
 ///------------- 运行当前 Lua 文件 -------------
 
-const runButton = document.getElementById('run-btn');
+///运行按钮：主分窗与拆分出的副分窗各有一个，共用同一运行状态
+const runButtons = new Set();
+
+///按当前运行状态刷新所有运行按钮（图标/提示/运行态配色）
+function applyRunButtonState()
+{
+    runButtons.forEach((button) =>
+    {
+        if(! button.isConnected)
+        {
+            runButtons.delete(button);
+            return;
+        }
+
+        button.classList.toggle('running', runState.running);
+        button.textContent = runState.running ? '■' : '▶';
+
+        const tip = runState.running ? '停止运行 (Shift+F5)' : '运行当前文件 (F5)';
+        button.dataset.tip = tip;
+        button.setAttribute('aria-label', tip);
+    });
+}
+
+///给当前 DOM 里尚未接线的运行按钮绑定点击（拆分/合并分窗后按钮会增删）
+function bindRunButtons()
+{
+    document.querySelectorAll('.run-btn').forEach((button) =>
+    {
+        if(button.dataset.runBound)
+        {
+            return;
+        }
+
+        button.dataset.runBound = '1';
+        button.addEventListener('click', () =>
+        {
+            if(runState.running)
+            {
+                stopRun();
+            }
+            else
+            {
+                runCurrentFile();
+            }
+        });
+        runButtons.add(button);
+    });
+
+    applyRunButtonState();
+}
 
 function setRunning(running)
 {
     runState.running = running;
-    runButton.classList.toggle('running', running);
-    runButton.textContent = running ? '■' : '▶';
-
-    const tip = running ? '停止运行 (Shift+F5)' : '运行当前文件 (F5)';
-    runButton.dataset.tip = tip;
-    runButton.setAttribute('aria-label', tip);
+    applyRunButtonState();
 }
 
 function appendRunNotice(text, level = 'info')
@@ -368,17 +431,8 @@ async function stopRun()
     runView.setRunning(false);
 }
 
-runButton.addEventListener('click', () =>
-{
-    if(runState.running)
-    {
-        stopRun();
-    }
-    else
-    {
-        runCurrentFile();
-    }
-});
+///初始绑定主分窗的运行按钮
+bindRunButtons();
 
 ///右侧符号面板：常驻展示当前活动组的文档符号，视图菜单负责显隐
 const symbolPanel = createSymbolPanel(document.getElementById('symbol-panel'), {
@@ -795,6 +849,7 @@ function scheduleWorkspaceSave()
             active: state.active,
             groups: state.groups,
             layout: state.layout,
+            layoutTree: state.layoutTree,
             activeGroup: state.activeGroup,
             sidebar: getSidebarState(),
         }).catch(() =>
@@ -804,9 +859,48 @@ function scheduleWorkspaceSave()
     }, 1200);
 }
 
+///立即保存工作区状态（关闭/切换工程前调用，避免防抖窗口内丢失最新布局）
+function flushWorkspaceSave()
+{
+    if(! isHostAvailable())
+    {
+        return Promise.resolve();
+    }
+
+    if(workspaceSaveTimer !== null)
+    {
+        clearTimeout(workspaceSaveTimer);
+        workspaceSaveTimer = null;
+    }
+
+    const state = session.getState();
+
+    if(state.tabs.some((tab) => tab.path.toLowerCase().endsWith('.monacoedit.json')))
+    {
+        return Promise.resolve();
+    }
+
+    return request('workspace.save', {
+        version: 1,
+        tabs: state.tabs,
+        active: state.active,
+        groups: state.groups,
+        layout: state.layout,
+        layoutTree: state.layoutTree,
+        activeGroup: state.activeGroup,
+        sidebar: getSidebarState(),
+    }).catch(() =>
+    {
+        ///未打开工程时宿主会拒绝，忽略即可
+    });
+}
+
 session.onStateChanged(() =>
 {
     scheduleWorkspaceSave();
+
+    ///拆分/合并分窗后补绑新出现的运行按钮
+    bindRunButtons();
 
     ///活动分窗或导航栈变化时刷新命令中心的后退/前进可用状态
     commandCenter.refreshHistory();

@@ -211,7 +211,7 @@ body.resizing {
     display: flex;
 }
 
-/* 编辑组容器：未拆分时纵向铺满，拆分后按 data-layout 决定排列方向 */
+/* 编辑组容器：未拆分时纵向铺满，拆分后由布局树生成嵌套拆分容器 */
 .editor-groups {
     flex: 1;
     min-width: 0;
@@ -220,20 +220,20 @@ body.resizing {
     flex-direction: column;
 }
 
-.editor-groups[data-layout="right"] {
+/* 拆分容器：可多层嵌套，data-direction 决定排列轴 */
+.editor-split {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+}
+
+.editor-split[data-direction="row"] {
     flex-direction: row;
 }
 
-.editor-groups[data-layout="left"] {
-    flex-direction: row-reverse;
-}
-
-.editor-groups[data-layout="down"] {
+.editor-split[data-direction="column"] {
     flex-direction: column;
-}
-
-.editor-groups[data-layout="up"] {
-    flex-direction: column-reverse;
 }
 
 /* 单个编辑组：标签栏 + 面包屑 + 编辑器，拆分后按比例平分 */
@@ -246,7 +246,7 @@ body.resizing {
     position: relative;
 }
 
-/* 分窗分隔条：位于主组与副组之间，拖拽调整主组大小 */
+/* 分窗分隔条：位于同一拆分容器的两个子节点之间，拖拽调整占比 */
 .group-splitter {
     flex: 0 0 5px;
     background: #3c3c3c;
@@ -259,13 +259,11 @@ body.resizing {
     background: #007acc;
 }
 
-.editor-groups[data-layout="right"] .group-splitter,
-.editor-groups[data-layout="left"] .group-splitter {
+.group-splitter[data-axis="col"] {
     cursor: col-resize;
 }
 
-.editor-groups[data-layout="down"] .group-splitter,
-.editor-groups[data-layout="up"] .group-splitter {
+.group-splitter[data-axis="row"] {
     cursor: row-resize;
 }
 
@@ -625,6 +623,11 @@ body.tab-dragging * {
 .tab-list-btn:hover {
     color: #ffffff;
     background: #3a3d41;
+}
+
+/* 隐藏态的按钮（如未拆分时的关闭分窗）：display:flex 会覆盖 [hidden]，需显式声明 */
+.tab-list-btn[hidden] {
+    display: none;
 }
 
 /* 无历史可回退/前进时置灰且不响应悬停 */
