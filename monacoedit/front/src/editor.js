@@ -2067,6 +2067,12 @@ export function createEditorSession(monaco, options = {})
         {
             activate(targetId, main.id);
         }
+        else if(main.openIds.length === 0)
+        {
+            ///合并后主组为空：重置欢迎页状态，避免沿用旧组已关闭的欢迎标签
+            handleEmptyGroup(main);
+            return;
+        }
 
         renderTabs(main);
         notifyStateChanged();

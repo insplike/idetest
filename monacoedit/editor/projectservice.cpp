@@ -667,9 +667,17 @@ bool ProjectService::open(const QString& root, QString& error)
         return false;
     }
 
-    ///重开工程时清掉旧监听，避免句柄残留
-    m_watcher.removePaths(m_watcher.directories());
-    m_watcher.removePaths(m_watcher.files());
+    ///重开工程时清掉旧监听，避免句柄残留；列表为空时 removePaths 会打印警告，先判空
+    const QStringList oldDirs = m_watcher.directories();
+    if(! oldDirs.isEmpty())
+    {
+        m_watcher.removePaths(oldDirs);
+    }
+    const QStringList oldFiles = m_watcher.files();
+    if(! oldFiles.isEmpty())
+    {
+        m_watcher.removePaths(oldFiles);
+    }
     m_dirSignatures.clear();
     watchDir(m_root);
     return true;
@@ -677,8 +685,16 @@ bool ProjectService::open(const QString& root, QString& error)
 
 void ProjectService::close()
 {
-    m_watcher.removePaths(m_watcher.directories());
-    m_watcher.removePaths(m_watcher.files());
+    const QStringList oldDirs = m_watcher.directories();
+    if(! oldDirs.isEmpty())
+    {
+        m_watcher.removePaths(oldDirs);
+    }
+    const QStringList oldFiles = m_watcher.files();
+    if(! oldFiles.isEmpty())
+    {
+        m_watcher.removePaths(oldFiles);
+    }
     m_dirSignatures.clear();
     m_root.clear();
 }
